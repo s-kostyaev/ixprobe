@@ -107,6 +107,10 @@ When you hit a login screen, SSO redirect, MFA prompt, passkey, or human check:
   `snapshot --interactive-only` repeats card links or hides Shadow DOM data,
   use `ixprobe eval '<js>' --session <name>` to extract concise structured JSON
   directly from the page.
+- **One-shot DOM render (`render`):** for research/fetch pipelines (like
+  `sandwalk` / `swq`), `ixprobe render "<url>" --rendered-dom dom.html --raw-response raw.html --metadata meta.json [--public-only] [--block-media] [--session <name>] [--headed]`
+  captures rendered DOM, raw HTML, and classification metadata in one atomic
+  call without disturbing open tabs.
 - **Sandboxed shells (e.g. `srt` / macOS Seatbelt):** Chrome cannot launch
   directly inside a Seatbelt sandbox. If `ixprobe` returns
   `BROWSER_LAUNCH_FAILED` (permission/sandbox error), `STATE_DIR_UNWRITABLE`,

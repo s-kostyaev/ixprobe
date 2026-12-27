@@ -137,8 +137,23 @@ let run ~port_file =
                                   ]
                               ] )
                         ])
+                  | "Target.createBrowserContext" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      (`Assoc [ "browserContextId", `String "ctx-1" ])
+                  | "Target.createTarget" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      (`Assoc [ "targetId", `String "target-render-1" ])
                   | "Target.attachToTarget" ->
                     send_cdp_result writer ~id (`Assoc [ "sessionId", `String "sess-1" ])
+                  | "Browser.getVersion" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      (`Assoc [ "product", `String "Chrome/136.0.0.0" ])
                   | "Page.navigate" ->
                     let u = string_field params "url" in
                     current_url := u;
@@ -146,9 +161,48 @@ let run ~port_file =
                     send_cdp_event
                       writer
                       ?session_id:sid
+                      ~method_:"Network.requestWillBeSent"
+                      (`Assoc
+                        [ "requestId", `String "doc-req-1"
+                        ; "frameId", `String "f1"
+                        ; "type", `String "Document"
+                        ; "request", `Assoc [ "url", `String u; "method", `String "GET" ]
+                        ]);
+                    send_cdp_event
+                      writer
+                      ?session_id:sid
+                      ~method_:"Network.responseReceived"
+                      (`Assoc
+                        [ "requestId", `String "doc-req-1"
+                        ; "frameId", `String "f1"
+                        ; "type", `String "Document"
+                        ; ( "response"
+                          , `Assoc
+                              [ "url", `String u
+                              ; "status", `Int 200
+                              ; "mimeType", `String "text/html"
+                              ] )
+                        ]);
+                    send_cdp_event
+                      writer
+                      ?session_id:sid
+                      ~method_:"Network.loadingFinished"
+                      (`Assoc [ "requestId", `String "doc-req-1" ]);
+                    send_cdp_event
+                      writer
+                      ?session_id:sid
                       ~method_:"Page.frameNavigated"
                       (`Assoc [ "frame", `Assoc [ "url", `String u ] ]);
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [ "frameId", `String "f1" ])
+                  | "Network.getResponseBody" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      ?session_id:sid
+                      (`Assoc
+                        [ "body", `String "<html><body><main><h1>Raw Mock</h1></main></body></html>"
+                        ; "base64Encoded", `Bool false
+                        ])
                   | "Accessibility.getFullAXTree" ->
                     let nodes =
                       `List
@@ -267,6 +321,14 @@ let run ~port_file =
                       then `String !current_title
                       else if String.equal expr "document.readyState"
                       then `String "complete"
+                      else if String.is_substring expr ~substring:"outerHTML"
+                      then
+                        `String
+                          "<!doctype html><html><head><title>Mock Page</title></head><body><main><h1>Rendered Article</h1><p>This rendered article contains plenty of real prose content so that the page classifier classifies it cleanly as content rather than empty or blocked.</p></main></body></html>"
+                      else if String.is_substring expr ~substring:"innerText"
+                      then
+                        `String
+                          "Rendered Article. This rendered article contains plenty of real prose content so that the page classifier classifies it cleanly as content rather than empty or blocked. Extra sentences ensure visible text exceeds two hundred characters comfortably."
                       else if String.is_substring expr ~substring:"horizontal_overflow"
                       then
                         `Assoc

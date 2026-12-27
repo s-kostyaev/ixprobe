@@ -490,14 +490,30 @@ module Events = struct
 end
 
 module Client = struct
+  type listener =
+    { session_id : string option
+    ; callback : method_:string -> params:Yojson.Safe.t -> unit
+    }
+
   type t =
     { writer : Writer.t
     ; mutable closed : bool
     ; mutable next_id : int
+    ; mutable next_listener_id : int
     ; pending : (int, (Yojson.Safe.t, string) Result.t Ivar.t) Hashtbl.t
+    ; listeners : (int, listener) Hashtbl.t
     ; events : Events.t
     ; closed_ivar : unit Ivar.t
     }
+
+  let add_listener ?session_id t ~f =
+    t.next_listener_id <- t.next_listener_id + 1;
+    let id = t.next_listener_id in
+    Hashtbl.set t.listeners ~key:id ~data:{ session_id; callback = f };
+    id
+  ;;
+
+  let remove_listener t id = Hashtbl.remove t.listeners id
 
   let random_mask () =
     let b = Bytes.create 4 in
@@ -560,6 +576,18 @@ module Client = struct
          (match assoc_find "method" with
           | Some (`String method_) ->
             let params = assoc_find "params" |> Option.value ~default:(`Assoc []) in
+            let event_sid =
+              match assoc_find "sessionId" with
+              | Some (`String s) -> Some s
+              | _ -> None
+            in
+            Hashtbl.iter t.listeners ~f:(fun { session_id; callback } ->
+              let matches =
+                match session_id with
+                | None -> true
+                | Some want -> Option.equal String.equal (Some want) event_sid
+              in
+              if matches then callback ~method_ ~params);
             Events.handle_event t.events ~method_ ~params
           | _ -> ()))
     | Ok _ -> ()
@@ -644,7 +672,9 @@ module Client = struct
                  { writer
                  ; closed = false
                  ; next_id = 0
+                 ; next_listener_id = 0
                  ; pending = Int.Table.create ()
+                 ; listeners = Int.Table.create ()
                  ; events
                  ; closed_ivar = Ivar.create ()
                  }
@@ -909,5 +939,58 @@ module Plain_browser = struct
         Process.send_signal t.process Signal.kill;
         let%map _ = t.exited in
         ())
+  ;;
+end
+
+module Host_guard = struct
+  type t = { cache : bool String.Table.t }
+
+  let create () = { cache = String.Table.create () }
+
+  let proxy_configured ~scheme =
+    let vars =
+      if String.Caseless.equal scheme "https"
+      then [ "HTTPS_PROXY"; "https_proxy"; "ALL_PROXY"; "all_proxy" ]
+      else [ "HTTP_PROXY"; "http_proxy"; "ALL_PROXY"; "all_proxy" ]
+    in
+    List.exists vars ~f:(fun v ->
+      match Sys.getenv v with
+      | Some s when not (String.is_empty (String.strip s)) -> true
+      | _ -> false)
+  ;;
+
+  let is_public_host t ~scheme host =
+    let key = String.lowercase scheme ^ ":" ^ String.lowercase host in
+    match Hashtbl.find t.cache key with
+    | Some res -> Deferred.return res
+    | None ->
+      let%map res =
+        match Ixprobe_core.Public_host.classify_host host with
+        | `Non_public -> Deferred.return false
+        | `Public_literal -> Deferred.return true
+        | `Needs_dns h ->
+          (match%map
+             Monitor.try_with_or_error (fun () ->
+               Unix.Addr_info.get
+                 ~host:h
+                 [ Unix.Addr_info.AI_SOCKTYPE Unix.SOCK_STREAM ])
+           with
+           | Error _ -> proxy_configured ~scheme
+           | Ok [] -> proxy_configured ~scheme
+           | Ok infos ->
+             List.for_all infos ~f:(fun info ->
+               match info.ai_addr with
+               | Unix.ADDR_INET (inet, _) ->
+                 Ixprobe_core.Public_host.is_public_ip (Unix.Inet_addr.to_string inet)
+               | Unix.ADDR_UNIX _ -> false))
+      in
+      Hashtbl.set t.cache ~key ~data:res;
+      res
+  ;;
+
+  let is_public_http_url t raw =
+    match Ixprobe_core.Public_host.parse_http_url raw with
+    | Error _ -> Deferred.return false
+    | Ok { scheme; host } -> is_public_host t ~scheme host
   ;;
 end

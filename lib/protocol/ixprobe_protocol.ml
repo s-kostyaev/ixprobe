@@ -68,6 +68,19 @@ module Request = struct
         ; selector : string option
         ; annotate : bool
         }
+    | Render of
+        { url : string
+        ; rendered_dom_path : string
+        ; raw_response_path : string option
+        ; metadata_path : string
+        ; headed : bool
+        ; public_only : bool
+        ; block_media : bool
+        ; max_requests : int
+        ; max_artifact_bytes : int
+        ; wait_ms : int
+        ; session_opts : session_opts option
+        }
     | Close of { shutdown : bool }
 
   let opt_string name = Option.map ~f:(fun v -> name, `String v)
@@ -149,6 +162,34 @@ module Request = struct
             ; Some ("full_page", `Bool full_page)
             ; opt_string "selector" selector
             ; Some ("annotate", `Bool annotate)
+            ] )
+      | Render
+          { url
+          ; rendered_dom_path
+          ; raw_response_path
+          ; metadata_path
+          ; headed
+          ; public_only
+          ; block_media
+          ; max_requests
+          ; max_artifact_bytes
+          ; wait_ms
+          ; session_opts
+          } ->
+        ( "render"
+        , List.filter_opt
+            [ Some ("url", `String url)
+            ; Some ("rendered_dom_path", `String rendered_dom_path)
+            ; opt_string "raw_response_path" raw_response_path
+            ; Some ("metadata_path", `String metadata_path)
+            ; Some ("headed", `Bool headed)
+            ; Some ("public_only", `Bool public_only)
+            ; Some ("block_media", `Bool block_media)
+            ; Some ("max_requests", `Int max_requests)
+            ; Some ("max_artifact_bytes", `Int max_artifact_bytes)
+            ; Some ("wait_ms", `Int wait_ms)
+            ; Option.map session_opts ~f:(fun o ->
+                "session_opts", session_opts_to_yojson o)
             ] )
       | Close { shutdown } ->
         "close", if shutdown then [ "shutdown", `Bool true ] else []
@@ -321,6 +362,38 @@ module Request = struct
          let%bind selector = opt_string_field fields "selector" in
          let%bind annotate = bool_field ~default:false fields "annotate" in
          Ok (Screenshot { out_path; full_page; selector; annotate })
+       | "render" ->
+         let%bind url = req_string fields "url" in
+         let%bind rendered_dom_path = req_string fields "rendered_dom_path" in
+         let%bind raw_response_path = opt_string_field fields "raw_response_path" in
+         let%bind metadata_path = req_string fields "metadata_path" in
+         let%bind headed = bool_field ~default:false fields "headed" in
+         let%bind public_only = bool_field ~default:false fields "public_only" in
+         let%bind block_media = bool_field ~default:false fields "block_media" in
+         let%bind max_requests = int_field ~default:300 fields "max_requests" in
+         let%bind max_artifact_bytes =
+           int_field ~default:(20 * 1024 * 1024) fields "max_artifact_bytes"
+         in
+         let%bind wait_ms = int_field ~default:8000 fields "wait_ms" in
+         let%bind session_opts =
+           match assoc_find fields "session_opts" with
+           | None | Some `Null -> Ok None
+           | Some v -> parse_session_opts v >>| Option.some
+         in
+         Ok
+           (Render
+              { url
+              ; rendered_dom_path
+              ; raw_response_path
+              ; metadata_path
+              ; headed
+              ; public_only
+              ; block_media
+              ; max_requests
+              ; max_artifact_bytes
+              ; wait_ms
+              ; session_opts
+              })
         | "close" ->
           let%bind shutdown = bool_field ~default:false fields "shutdown" in
           Ok (Close { shutdown })

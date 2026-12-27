@@ -131,6 +131,20 @@ Multi-session host daemon (`ixprobe serve`) multiplexes arbitrary --session name
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe status --session beta | jq -c '{ok, session: .result.session, mode: .result.mode}'
   {"ok":true,"session":"beta","mode":"attached"}
 
+Render works ephemerally, with --session, and enforces --public-only SSRF guard:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://127.0.0.1:8080 --rendered-dom "$PWD/r1.html" --metadata "$PWD/m1.json" --public-only | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"INVALID_URL"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://localhost:5173/article --rendered-dom "$PWD/r-ephem.html" --raw-response "$PWD/raw-ephem.html" --metadata "$PWD/m-ephem.json" --block-media | jq -c '{ok, status: .result.status, cls: .result.classification, session: .result.session, raw_ok: (.result.raw_response != null)}'
+  {"ok":true,"status":200,"cls":"content","session":null,"raw_ok":true}
+
+  $ jq -c '{status, classification, chromium_version, headed, session}' "$PWD/m-ephem.json"
+  {"status":200,"classification":"content","chromium_version":"Chrome/136.0.0.0","headed":false,"session":null}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://localhost:5173/article --session beta --rendered-dom "$PWD/r-sess.html" --metadata "$PWD/m-sess.json" | jq -c '{ok, status: .result.status, cls: .result.classification, session: .result.session}'
+  {"ok":true,"status":200,"cls":"content","session":"beta"}
+
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --stop | jq -c '{ok, host: .result.host, stopped: .result.stopped}'
   {"ok":true,"host":true,"stopped":true}
 

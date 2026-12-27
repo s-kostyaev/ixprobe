@@ -723,6 +723,149 @@ let screenshot_command =
               { out_path; full_page; selector; annotate })))
 ;;
 
+let render_command =
+  Command.async
+    ~summary:
+      "Render a web page into DOM HTML, raw response HTML, and metadata JSON."
+    (let%map_open.Command url = anon ("URL" %: string)
+     and rendered_dom =
+       flag
+         "--rendered-dom"
+         (required string)
+         ~doc:"PATH Output path for rendered DOM HTML"
+     and raw_response =
+       flag
+         "--raw-response"
+         (optional string)
+         ~doc:"PATH Optional output path for raw initial HTML response"
+     and metadata =
+       flag
+         "--metadata"
+         (required string)
+         ~doc:"PATH Output path for browser metadata JSON"
+     and session =
+       flag
+         "--session"
+         (optional string)
+         ~doc:"SLUG Optional persistent session (omit for clean ephemeral context)"
+     and headed =
+       flag
+         "--headed"
+         no_arg
+         ~doc:"Render in a visible browser window (useful for bot-sensitive sites)"
+     and public_only =
+       flag
+         "--public-only"
+         no_arg
+         ~doc:"Enforce public HTTP/HTTPS SSRF guard on URL, redirects, and subresources"
+     and block_media =
+       flag
+         "--block-media"
+         no_arg
+         ~doc:"Block Image, Font, and Media subresources"
+     and max_requests =
+       flag
+         "--max-requests"
+         (optional_with_default 300 int)
+         ~doc:"INT Maximum network requests per render (default 300)"
+     and max_artifact_bytes =
+       flag
+         "--max-artifact-bytes"
+         (optional_with_default (20 * 1024 * 1024) int)
+         ~doc:"BYTES Maximum output artifact size (default 20 MiB)"
+     and wait_ms =
+       flag
+         "--wait-ms"
+         (optional_with_default 8000 int)
+         ~doc:"MS Maximum settle wait after navigation (default 8000)"
+     and cdp =
+       flag
+         "--cdp"
+         (optional string)
+         ~doc:"URL Attach to existing Chrome CDP endpoint"
+     and browser_bin =
+       flag
+         "--browser-bin"
+         (optional string)
+         ~doc:"PATH Explicit Chrome/Chromium/Brave executable"
+     and idle_timeout =
+       flag
+         "--idle-timeout"
+         (optional_with_default 900 int)
+         ~doc:"SEC Session idle timeout when --session is used"
+     in
+     fun () ->
+       let rendered_dom_path = resolve_absolute_path rendered_dom in
+       let raw_response_path = Option.map raw_response ~f:resolve_absolute_path in
+       let metadata_path = resolve_absolute_path metadata in
+       let session_opts : Ixprobe_protocol.Request.session_opts =
+         { ephemeral = Option.is_none session
+         ; profile_dir = None
+         ; cdp_endpoint = cdp
+         ; browser_bin
+         ; idle_timeout_sec = idle_timeout
+         }
+       in
+       let req =
+         Ixprobe_protocol.Request.Render
+           { url
+           ; rendered_dom_path
+           ; raw_response_path
+           ; metadata_path
+           ; headed
+           ; public_only
+           ; block_media
+           ; max_requests
+           ; max_artifact_bytes
+           ; wait_ms
+           ; session_opts = Some session_opts
+           }
+       in
+       match session with
+       | Some raw_slug ->
+         with_slug raw_slug (fun slug ->
+           if%bind host_alive ()
+           then send_or_fail ~slug req
+           else (
+             match%bind
+               ensure_daemon
+                 ~slug
+                 ~ephemeral:false
+                 ~profile_dir:None
+                 ~cdp
+                 ~browser_bin
+                 ~headed
+                 ~viewport:{ width = 1440; height = 900 }
+                 ~idle_timeout
+                 ()
+             with
+             | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
+             | Ok () -> send_or_fail ~slug req))
+       | None ->
+         if%bind host_alive ()
+         then
+           Ixprobe_daemon.send_host_request ~timeout:(Time_float.Span.of_sec 120.) req
+           >>= handle_daemon_reply ~slug_s:"ephemeral"
+         else (
+           let%bind envelope =
+             Ixprobe_daemon.render_ephemeral_browser
+               ?cdp_endpoint:cdp
+               ?browser_bin
+               ~url
+               ~rendered_dom_path
+               ~raw_response_path
+               ~metadata_path
+               ~headed
+               ~public_only
+               ~block_media
+               ~max_requests
+               ~max_artifact_bytes
+               ~wait_ms
+               ()
+           in
+           print_envelope_and_exit envelope))
+;;
+
 let status_command =
   Command.async
     ~summary:"Show active session status."
@@ -965,6 +1108,7 @@ let command =
     ; "console", console_command
     ; "network", network_command
     ; "screenshot", screenshot_command
+    ; "render", render_command
     ; "status", status_command
     ; "close", close_command
     ; "serve", serve_command
