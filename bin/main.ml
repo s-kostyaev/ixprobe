@@ -49,6 +49,16 @@ let daemon_alive ~slug =
   | Error _ -> false
 ;;
 
+let host_alive () =
+  match%map
+    Ixprobe_daemon.send_host_request
+      ~timeout:(Time_float.Span.of_sec 1.)
+      Ixprobe_protocol.Request.Ping
+  with
+  | Ok _ -> true
+  | Error _ -> false
+;;
+
 let read_log_hint log_file =
   match
     Or_error.try_with (fun () ->
@@ -88,10 +98,9 @@ let ensure_daemon
     match Or_error.try_with (fun () -> Core_unix.mkdir_p ~perm:0o700 sdir) with
     | Error err ->
       let next =
-        sprintf
-          "Set IXPROBE_STATE_DIR=<writable-dir> or start a host daemon outside \
-           the sandbox: ixprobe serve --session %s"
-          slug_s
+        "Set IXPROBE_STATE_DIR=<writable-dir>, or if running inside a sandbox \
+         (e.g. srt), ask the user to start the host daemon outside the sandbox \
+         with `ixprobe serve`."
       in
       Deferred.return
         (Error
@@ -157,10 +166,8 @@ let ensure_daemon
                | None -> ""
              in
              let next =
-               sprintf
-                 "If running inside a sandbox (e.g. srt), start the host daemon \
-                  outside the sandbox: ixprobe serve --session %s"
-                 slug_s
+               "If running inside a sandbox (e.g. srt), ask the user to start \
+                the host daemon outside the sandbox with `ixprobe serve`."
              in
              Deferred.return
                (Error
@@ -180,9 +187,91 @@ let ensure_daemon
          wait_ready 100))
 ;;
 
-let send_or_fail ~slug req =
-  let slug_s = Ixprobe_core.Slug.to_string slug in
-  match%bind Ixprobe_daemon.send_request ~slug req with
+let ensure_host_daemon ~cdp ~browser_bin ~headed ~viewport ~idle_timeout () =
+  if%bind host_alive ()
+  then Deferred.return (Ok ())
+  else (
+    let sroot = Ixprobe_daemon.Paths.sessions_root () in
+    match Or_error.try_with (fun () -> Core_unix.mkdir_p ~perm:0o700 sroot) with
+    | Error err ->
+      Deferred.return
+        (Error
+           ( Ixprobe_core.Error_domain.Environment
+           , "STATE_DIR_UNWRITABLE"
+           , sprintf
+               "Cannot create sessions directory %s: %s"
+               sroot
+               (Error.to_string_hum err)
+           , Some
+               "Run `ixprobe serve` outside any sandbox, or set \
+                IXPROBE_STATE_DIR=<writable-dir>." ))
+    | Ok () ->
+      let log_file = Ixprobe_daemon.Paths.host_log_path () in
+      let exe = Sys.executable_name in
+      let host_args =
+        List.concat
+          [ [ "host-serve"
+            ; "--viewport"
+            ; sprintf "%dx%d" viewport.Ixprobe_core.Viewport.width viewport.height
+            ; "--idle-timeout"
+            ; Int.to_string idle_timeout
+            ]
+          ; (if headed then [ "--headed" ] else [])
+          ; Option.value_map cdp ~default:[] ~f:(fun u -> [ "--cdp"; u ])
+          ; Option.value_map browser_bin ~default:[] ~f:(fun b ->
+              [ "--browser-bin"; b ])
+          ]
+      in
+      let%bind spawned =
+        Process.create
+          ~env:(`Extend [ "IXPROBE_DAEMON_LOG", log_file ])
+          ~prog:"/bin/sh"
+          ~args:
+            ([ "-c"
+             ; "nohup \"$@\" </dev/null >>\"$IXPROBE_DAEMON_LOG\" 2>&1 &"
+             ; "_"
+             ; exe
+             ]
+             @ host_args)
+          ()
+      in
+      (match spawned with
+       | Error err ->
+         Deferred.return
+           (Error
+              ( Ixprobe_core.Error_domain.Environment
+              , "DAEMON_START_FAILED"
+              , Error.to_string_hum err
+              , None ))
+       | Ok proc ->
+         let%bind _ = Process.wait proc in
+         let rec wait_ready attempts =
+           if attempts <= 0
+           then (
+             let detail =
+               match read_log_hint log_file with
+               | Some hint -> sprintf " (%s)" hint
+               | None -> ""
+             in
+             Deferred.return
+               (Error
+                  ( Ixprobe_core.Error_domain.Environment
+                  , "DAEMON_START_TIMEOUT"
+                  , sprintf
+                      "Host daemon did not become ready%s. Inspect %s."
+                      detail
+                      log_file
+                  , None )))
+           else if%bind host_alive ()
+           then Deferred.return (Ok ())
+           else (
+             let%bind () = Clock.after (Time_float.Span.of_ms 100.) in
+             wait_ready (attempts - 1))
+         in
+         wait_ready 100))
+;;
+
+let handle_daemon_reply ~slug_s = function
   | Ok line ->
     (match Or_error.try_with (fun () -> Yojson.Safe.from_string line) with
      | Ok json -> print_envelope_and_exit json
@@ -205,6 +294,17 @@ let send_or_fail ~slug req =
       ~code:"SESSION_NOT_RUNNING"
       ~message:(sprintf "Session %S is not running." slug_s)
       ()
+;;
+
+let send_or_fail ~slug req =
+  let slug_s = Ixprobe_core.Slug.to_string slug in
+  if%bind host_alive ()
+  then
+    Ixprobe_daemon.send_host_request ~session:slug_s req
+    >>= handle_daemon_reply ~slug_s
+  else
+    Ixprobe_daemon.send_request ~slug req
+    >>= handle_daemon_reply ~slug_s
 ;;
 
 let session_flag =
@@ -304,23 +404,39 @@ let open_command =
            let startup_vp =
              Option.value viewport ~default:Ixprobe_core.Viewport.default
            in
-           (match%bind
-              ensure_daemon
-                ~slug
-                ~ephemeral
-                ~profile_dir
-                ~cdp
-                ~browser_bin
-                ~headed
-                ~viewport:startup_vp
-                ~idle_timeout
-                ()
-            with
-            | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
-            | Ok () ->
-              send_or_fail
-                ~slug
-                (Ixprobe_protocol.Request.Open { url; viewport; headed = headed_opt })))))
+           let session_opts : Ixprobe_protocol.Request.session_opts =
+             { ephemeral
+             ; profile_dir = Option.map profile_dir ~f:resolve_absolute_path
+             ; cdp_endpoint = cdp
+             ; browser_bin
+             ; idle_timeout_sec = idle_timeout
+             }
+           in
+           let req =
+             Ixprobe_protocol.Request.Open
+               { url
+               ; viewport
+               ; headed = headed_opt
+               ; session_opts = Some session_opts
+               }
+           in
+           if%bind host_alive ()
+           then send_or_fail ~slug req
+           else (
+             match%bind
+               ensure_daemon
+                 ~slug
+                 ~ephemeral
+                 ~profile_dir
+                 ~cdp
+                 ~browser_bin
+                 ~headed
+                 ~viewport:startup_vp
+                 ~idle_timeout
+                 ()
+             with
+             | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
+             | Ok () -> send_or_fail ~slug req))))
 ;;
 
 let handoff_command =
@@ -351,21 +467,35 @@ let handoff_command =
      in
      fun () ->
        with_slug session (fun slug ->
-       match%bind
-         ensure_daemon
-           ~slug
-           ~ephemeral:false
-           ~profile_dir:None
-           ~cdp
-           ~browser_bin
-           ~headed:true
-           ~viewport:Ixprobe_core.Viewport.default
-           ~idle_timeout
-           ()
-       with
-       | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
-       | Ok () ->
-         send_or_fail ~slug (Ixprobe_protocol.Request.Handoff { url; reason })))
+       let session_opts : Ixprobe_protocol.Request.session_opts =
+         { ephemeral = false
+         ; profile_dir = None
+         ; cdp_endpoint = cdp
+         ; browser_bin
+         ; idle_timeout_sec = idle_timeout
+         }
+       in
+       let req =
+         Ixprobe_protocol.Request.Handoff
+           { url; reason; session_opts = Some session_opts }
+       in
+       if%bind host_alive ()
+       then send_or_fail ~slug req
+       else (
+         match%bind
+           ensure_daemon
+             ~slug
+             ~ephemeral:false
+             ~profile_dir:None
+             ~cdp
+             ~browser_bin
+             ~headed:true
+             ~viewport:Ixprobe_core.Viewport.default
+             ~idle_timeout
+             ()
+         with
+         | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
+         | Ok () -> send_or_fail ~slug req)))
 ;;
 
 let resume_command =
@@ -663,38 +793,117 @@ let daemon_command =
          }))
 ;;
 
-let serve_command =
+let host_daemon_command =
   Command.async
-    ~summary:
-      "Start a persistent host-side session daemon (for sandboxed clients like srt)."
-    (let%map_open.Command session = session_flag
-     and ephemeral = flag "--ephemeral" no_arg ~doc:"Use a clean throwaway profile"
-     and profile_dir = flag "--profile-dir" (optional string) ~doc:"Explicit Chrome profile"
-     and cdp = flag "--cdp" (optional string) ~doc:"Attach to existing Chrome CDP endpoint"
-     and browser_bin = flag "--browser-bin" (optional string) ~doc:"Explicit browser binary"
-     and headed = flag "--headed" no_arg ~doc:"Start browser headed by default"
+    ~summary:"Internal multi-session host daemon."
+    (let%map_open.Command cdp = flag "--cdp" (optional string) ~doc:"Default CDP endpoint"
+     and browser_bin = flag "--browser-bin" (optional string) ~doc:"Default browser binary"
+     and headed = flag "--headed" no_arg ~doc:"Default headed mode"
      and viewport_raw =
        flag "--viewport" (optional_with_default "1280x800" string) ~doc:"Default viewport"
      and idle_timeout =
        flag
          "--idle-timeout"
-         (optional_with_default 0 int)
-         ~doc:"SEC Idle shutdown timeout in seconds (default 0 = never)"
+         (optional_with_default 900 int)
+         ~doc:"Per-session browser idle timeout in seconds"
+     in
+     fun () ->
+       let viewport =
+         Ixprobe_core.Viewport.parse viewport_raw
+         |> Result.ok
+         |> Option.value ~default:Ixprobe_core.Viewport.default
+       in
+       Ixprobe_daemon.run_host_daemon
+         { cdp_endpoint = cdp
+         ; browser_bin
+         ; default_headed = headed
+         ; default_viewport = viewport
+         ; default_session_idle_sec = idle_timeout
+         })
+;;
+
+let serve_command =
+  Command.async
+    ~summary:
+      "Manage the multi-session host daemon (serves all --session names for sandboxed clients)."
+    (let%map_open.Command stop =
+       flag "--stop" no_arg ~doc:"Stop the running host daemon and all active browsers"
+     and status =
+       flag "--status" no_arg ~doc:"Show host daemon status and active sessions"
+     and cdp = flag "--cdp" (optional string) ~doc:"Default CDP endpoint"
+     and browser_bin = flag "--browser-bin" (optional string) ~doc:"Explicit browser binary"
+     and headed = flag "--headed" no_arg ~doc:"Start browsers headed by default"
+     and viewport_raw =
+       flag "--viewport" (optional_with_default "1280x800" string) ~doc:"Default viewport"
+     and idle_timeout =
+       flag
+         "--idle-timeout"
+         (optional_with_default 900 int)
+         ~doc:"SEC Per-session browser idle timeout in seconds (0 disables, default 900)"
      and foreground =
        flag
          "--foreground"
          no_arg
-         ~doc:"Run daemon in the foreground instead of detaching"
+         ~doc:"Run host daemon in the foreground instead of detaching"
      in
      fun () ->
-       with_slug session (fun slug ->
-       if ephemeral && Option.is_some profile_dir
+       if stop && status
        then
          fail
            ~domain:Ixprobe_core.Error_domain.Contract
-           ~code:"CONFLICTING_PROFILE_FLAGS"
-           ~message:"Specify at most one of --ephemeral and --profile-dir."
+           ~code:"CONFLICTING_SERVE_FLAGS"
+           ~message:"Specify at most one of --stop and --status."
            ()
+       else if stop
+       then (
+         match%bind Ixprobe_daemon.send_host_request Ixprobe_protocol.Request.Host_shutdown with
+         | Ok line ->
+           (match Or_error.try_with (fun () -> Yojson.Safe.from_string line) with
+            | Ok json -> print_envelope_and_exit json
+            | Error _ ->
+              fail
+                ~domain:Ixprobe_core.Error_domain.Protocol
+                ~code:"INVALID_DAEMON_RESPONSE"
+                ~message:"Host daemon returned invalid JSON."
+                ())
+         | Error `Timeout ->
+           fail
+             ~domain:Ixprobe_core.Error_domain.Timeout
+             ~code:"DAEMON_TIMEOUT"
+             ~message:"Timed out waiting for host daemon shutdown."
+             ()
+         | Error (`Connect _) ->
+           fail
+             ~next:"ixprobe serve"
+             ~domain:Ixprobe_core.Error_domain.Contract
+             ~code:"HOST_NOT_RUNNING"
+             ~message:"Host daemon is not running."
+             ())
+       else if status
+       then (
+         match%bind Ixprobe_daemon.send_host_request Ixprobe_protocol.Request.Host_status with
+         | Ok line ->
+           (match Or_error.try_with (fun () -> Yojson.Safe.from_string line) with
+            | Ok json -> print_envelope_and_exit json
+            | Error _ ->
+              fail
+                ~domain:Ixprobe_core.Error_domain.Protocol
+                ~code:"INVALID_DAEMON_RESPONSE"
+                ~message:"Host daemon returned invalid JSON."
+                ())
+         | Error `Timeout ->
+           fail
+             ~domain:Ixprobe_core.Error_domain.Timeout
+             ~code:"DAEMON_TIMEOUT"
+             ~message:"Timed out waiting for host daemon status."
+             ()
+         | Error (`Connect _) ->
+           fail
+             ~next:"ixprobe serve"
+             ~domain:Ixprobe_core.Error_domain.Contract
+             ~code:"HOST_NOT_RUNNING"
+             ~message:"Host daemon is not running."
+             ())
        else (
          match Ixprobe_core.Viewport.parse viewport_raw with
          | Error msg ->
@@ -705,37 +914,22 @@ let serve_command =
              ()
          | Ok viewport ->
            if foreground
-           then (
-             let profile_mode =
-               if ephemeral
-               then Ixprobe_daemon.Config.Ephemeral
-               else (
-                 match profile_dir with
-                 | Some p -> Ixprobe_daemon.Config.Explicit (resolve_absolute_path p)
-                 | None -> Ixprobe_daemon.Config.Persistent)
-             in
-             Ixprobe_daemon.run_daemon
-               { slug
-               ; profile_mode
-               ; cdp_endpoint = cdp
+           then
+             Ixprobe_daemon.run_host_daemon
+               { cdp_endpoint = cdp
                ; browser_bin
-               ; initial_headed = headed
-               ; viewport
-               ; idle_timeout_sec = idle_timeout
-               ; stay_alive = true
-               })
+               ; default_headed = headed
+               ; default_viewport = viewport
+               ; default_session_idle_sec = idle_timeout
+               }
            else (
              match%bind
-               ensure_daemon
-                 ~slug
-                 ~ephemeral
-                 ~profile_dir
+               ensure_host_daemon
                  ~cdp
                  ~browser_bin
                  ~headed
                  ~viewport
                  ~idle_timeout
-                 ~stay_alive:true
                  ()
              with
              | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
@@ -744,11 +938,11 @@ let serve_command =
                  (Ixprobe_core.Envelope.success
                     ~result:
                       (`Assoc
-                        [ "session", `String (Ixprobe_core.Slug.to_string slug)
-                        ; "socket", `String (Ixprobe_daemon.Paths.socket_path ~slug)
+                        [ "host", `Bool true
+                        ; "socket", `String (Ixprobe_daemon.Paths.host_socket_path ())
                         ; "stay_alive", `Bool true
                         ])
-                    ())))) )
+                    ()))))
 ;;
 
 let command =
@@ -774,6 +968,7 @@ let command =
     ; "status", status_command
     ; "close", close_command
     ; "serve", serve_command
+    ; "host-serve", host_daemon_command
     ; "daemon-serve", daemon_command
     ]
 ;;

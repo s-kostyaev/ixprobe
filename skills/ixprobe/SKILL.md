@@ -109,13 +109,15 @@ When you hit a login screen, SSO redirect, MFA prompt, passkey, or human check:
   directly from the page.
 - **Sandboxed shells (e.g. `srt` / macOS Seatbelt):** Chrome cannot launch
   directly inside a Seatbelt sandbox. If `ixprobe` returns
-  `STATE_DIR_UNWRITABLE` or `DAEMON_START_TIMEOUT`, check whether a default
-  host daemon is already listening (`ixprobe status`) or ask the user to start
-  one outside the sandbox with `ixprobe serve --session <name>`. Once running
-  on the host, `open`, `handoff`, `resume`, `snapshot`, `check`, `screenshot`,
-  and `close` all work transparently over the allowed Unix socket (and `close`
-  keeps the host socket alive for future runs; use `ixprobe close --shutdown`
-  on the host to stop a `serve` daemon completely).
+  `BROWSER_LAUNCH_FAILED` (permission/sandbox error), `STATE_DIR_UNWRITABLE`,
+  or `DAEMON_START_TIMEOUT`, **do not try to run `ixprobe serve` inside the
+  sandbox** — stop and ask the user to start the shared multi-session host
+  daemon once outside the sandbox with `ixprobe serve`. Once `ixprobe serve` is
+  running on the host, every `--session <name>` automatically routes through
+  `sessions/host.sock` (with isolated profiles per session), and `open`,
+  `handoff`, `resume`, `snapshot`, `check`, `screenshot`, and `close` all work
+  transparently. The user can check or stop the host daemon with
+  `ixprobe serve --status` / `ixprobe serve --stop`.
 
 ## Error handling
 

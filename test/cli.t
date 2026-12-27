@@ -32,7 +32,7 @@ Invalid session slugs and conflicting profile flags fail closed:
 Unwritable state directory returns a typed environment error (no stack trace):
 
   $ mkdir -p ro_state && chmod 0555 ro_state
-  $ IXPROBE_STATE_DIR="$PWD/ro_state" ixprobe open http://localhost:5173 --session ro-test | jq -c '{ok, domain: .error.domain, code: .error.code, has_next: (.next | contains("ixprobe serve --session ro-test"))}'
+  $ IXPROBE_STATE_DIR="$PWD/ro_state" ixprobe open http://localhost:5173 --session ro-test | jq -c '{ok, domain: .error.domain, code: .error.code, has_next: (.next | contains("ixprobe serve"))}'
   {"ok":false,"domain":"environment","code":"STATE_DIR_UNWRITABLE","has_next":true}
   $ chmod 0755 ro_state && rmdir ro_state
 
@@ -108,24 +108,33 @@ Close stops the session daemon cleanly:
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe close --session demo
   {"ok":true,"result":{"session":"demo","closed":true}}
 
-Serve keeps the host daemon alive across close for sandboxed clients:
+Multi-session host daemon (`ixprobe serve`) multiplexes arbitrary --session names:
 
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --session hosted --cdp "http://127.0.0.1:$PORT" | jq -c '{ok, session: .result.session, stay_alive: .result.stay_alive}'
-  {"ok":true,"session":"hosted","stay_alive":true}
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --cdp "http://127.0.0.1:$PORT" | jq -c '{ok, host: .result.host, stay_alive: .result.stay_alive}'
+  {"ok":true,"host":true,"stay_alive":true}
 
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe open http://localhost:5173/app --session hosted | jq -c '{ok, action: .result.action}'
-  {"ok":true,"action":"open"}
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe open http://localhost:5173/app --session alpha | jq -c '{ok, action: .result.action, session: .result.session}'
+  {"ok":true,"action":"open","session":"alpha"}
 
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe close --session hosted | jq -c '{ok, closed: .result.closed, kept: .result.daemon_kept_alive}'
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe open http://localhost:5173/app --session beta | jq -c '{ok, action: .result.action, session: .result.session}'
+  {"ok":true,"action":"open","session":"beta"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --status | jq -c '{ok, active: .result.active_sessions, names: [.result.sessions[].session]}'
+  {"ok":true,"active":2,"names":["alpha","beta"]}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe close --session alpha | jq -c '{ok, closed: .result.closed, kept: .result.daemon_kept_alive}'
   {"ok":true,"closed":true,"kept":true}
 
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe status --session hosted | jq -c '{ok, mode: .result.mode}'
-  {"ok":true,"mode":"stopped"}
-
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe close --shutdown --session hosted
-  {"ok":true,"result":{"session":"hosted","closed":true}}
-
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe status --session hosted | jq -c '{ok, code: .error.code}'
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe status --session alpha | jq -c '{ok, code: .error.code}'
   {"ok":false,"code":"SESSION_NOT_RUNNING"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe status --session beta | jq -c '{ok, session: .result.session, mode: .result.mode}'
+  {"ok":true,"session":"beta","mode":"attached"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --stop | jq -c '{ok, host: .result.host, stopped: .result.stopped}'
+  {"ok":true,"host":true,"stopped":true}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --status | jq -c '{ok, code: .error.code}'
+  {"ok":false,"code":"HOST_NOT_RUNNING"}
 
   $ kill "$MOCK_PID" 2>/dev/null || true

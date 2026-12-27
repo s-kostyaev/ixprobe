@@ -3,19 +3,31 @@ open! Core
 let protocol_version = "ixprobe.v1"
 
 module Request = struct
+  type session_opts =
+    { ephemeral : bool
+    ; profile_dir : string option
+    ; cdp_endpoint : string option
+    ; browser_bin : string option
+    ; idle_timeout_sec : int
+    }
+
   type t =
     | Ping
+    | Host_status
+    | Host_shutdown
     | Status
     | Open of
         { url : string
         ; viewport : Ixprobe_core.Viewport.t option
         ; headed : bool option
+        ; session_opts : session_opts option
         }
     | Reload
     | Resize of Ixprobe_core.Viewport.t
     | Handoff of
         { url : string option
         ; reason : string option
+        ; session_opts : session_opts option
         }
     | Resume of { headless : bool }
     | Snapshot of
@@ -60,23 +72,44 @@ module Request = struct
 
   let opt_string name = Option.map ~f:(fun v -> name, `String v)
 
-  let to_yojson t =
+  let session_opts_to_yojson (o : session_opts) =
+    `Assoc
+      (List.filter_opt
+         [ Some ("ephemeral", `Bool o.ephemeral)
+         ; opt_string "profile_dir" o.profile_dir
+         ; opt_string "cdp_endpoint" o.cdp_endpoint
+         ; opt_string "browser_bin" o.browser_bin
+         ; Some ("idle_timeout_sec", `Int o.idle_timeout_sec)
+         ])
+  ;;
+
+  let to_yojson ?session t =
     let cmd, extra =
       match t with
       | Ping -> "ping", []
+      | Host_status -> "host_status", []
+      | Host_shutdown -> "host_shutdown", []
       | Status -> "status", []
-      | Open { url; viewport; headed } ->
+      | Open { url; viewport; headed; session_opts } ->
         ( "open"
         , List.filter_opt
             [ Some ("url", `String url)
             ; Option.map viewport ~f:(fun vp ->
                 "viewport", Ixprobe_core.Viewport.to_yojson vp)
             ; Option.map headed ~f:(fun h -> "headed", `Bool h)
+            ; Option.map session_opts ~f:(fun o ->
+                "session_opts", session_opts_to_yojson o)
             ] )
       | Reload -> "reload", []
       | Resize vp -> "resize", [ "viewport", Ixprobe_core.Viewport.to_yojson vp ]
-      | Handoff { url; reason } ->
-        "handoff", List.filter_opt [ opt_string "url" url; opt_string "reason" reason ]
+      | Handoff { url; reason; session_opts } ->
+        ( "handoff"
+        , List.filter_opt
+            [ opt_string "url" url
+            ; opt_string "reason" reason
+            ; Option.map session_opts ~f:(fun o ->
+                "session_opts", session_opts_to_yojson o)
+            ] )
       | Resume { headless } -> "resume", [ "headless", `Bool headless ]
       | Snapshot { interactive_only; max_nodes; out_path } ->
         ( "snapshot"
@@ -120,7 +153,15 @@ module Request = struct
       | Close { shutdown } ->
         "close", if shutdown then [ "shutdown", `Bool true ] else []
     in
-    `Assoc (("protocol", `String protocol_version) :: ("cmd", `String cmd) :: extra)
+    let session_field =
+      match session with
+      | Some s -> [ "session", `String s ]
+      | None -> []
+    in
+    `Assoc
+      (("protocol", `String protocol_version)
+       :: ("cmd", `String cmd)
+       :: (session_field @ extra))
   ;;
 
   let assoc_find fields k = List.Assoc.find fields k ~equal:String.equal
@@ -169,7 +210,19 @@ module Request = struct
     | _ -> Error "Invalid viewport object."
   ;;
 
-  let of_yojson = function
+  let parse_session_opts = function
+    | `Assoc sf ->
+      let open Result.Let_syntax in
+      let%bind ephemeral = bool_field ~default:false sf "ephemeral" in
+      let%bind profile_dir = opt_string_field sf "profile_dir" in
+      let%bind cdp_endpoint = opt_string_field sf "cdp_endpoint" in
+      let%bind browser_bin = opt_string_field sf "browser_bin" in
+      let%bind idle_timeout_sec = int_field ~default:900 sf "idle_timeout_sec" in
+      Ok { ephemeral; profile_dir; cdp_endpoint; browser_bin; idle_timeout_sec }
+    | _ -> Error "Invalid session_opts object."
+  ;;
+
+  let of_yojson_envelope = function
     | `Assoc fields ->
       let open Result.Let_syntax in
       let%bind proto = req_string fields "protocol" in
@@ -178,28 +231,42 @@ module Request = struct
         then Ok ()
         else Error (sprintf "Unsupported protocol %S." proto)
       in
+      let%bind session = opt_string_field fields "session" in
       let%bind cmd = req_string fields "cmd" in
-      (match cmd with
-       | "ping" -> Ok Ping
-       | "status" -> Ok Status
-       | "open" ->
-         let%bind url = req_string fields "url" in
-         let%bind viewport =
-           match assoc_find fields "viewport" with
-           | None | Some `Null -> Ok None
-           | Some v -> parse_viewport v >>| Option.some
-         in
-         let%bind headed = opt_bool_field fields "headed" in
-         Ok (Open { url; viewport; headed })
-       | "reload" -> Ok Reload
-       | "resize" ->
-         (match assoc_find fields "viewport" with
-          | Some v -> parse_viewport v >>| fun vp -> Resize vp
-          | None -> Error "Missing viewport.")
-       | "handoff" ->
-         let%bind url = opt_string_field fields "url" in
-         let%bind reason = opt_string_field fields "reason" in
-         Ok (Handoff { url; reason })
+      let%map req =
+        match cmd with
+        | "ping" -> Ok Ping
+        | "host_status" -> Ok Host_status
+        | "host_shutdown" -> Ok Host_shutdown
+        | "status" -> Ok Status
+        | "open" ->
+          let%bind url = req_string fields "url" in
+          let%bind viewport =
+            match assoc_find fields "viewport" with
+            | None | Some `Null -> Ok None
+            | Some v -> parse_viewport v >>| Option.some
+          in
+          let%bind headed = opt_bool_field fields "headed" in
+          let%bind session_opts =
+            match assoc_find fields "session_opts" with
+            | None | Some `Null -> Ok None
+            | Some v -> parse_session_opts v >>| Option.some
+          in
+          Ok (Open { url; viewport; headed; session_opts })
+        | "reload" -> Ok Reload
+        | "resize" ->
+          (match assoc_find fields "viewport" with
+           | Some v -> parse_viewport v >>| fun vp -> Resize vp
+           | None -> Error "Missing viewport.")
+        | "handoff" ->
+          let%bind url = opt_string_field fields "url" in
+          let%bind reason = opt_string_field fields "reason" in
+          let%bind session_opts =
+            match assoc_find fields "session_opts" with
+            | None | Some `Null -> Ok None
+            | Some v -> parse_session_opts v >>| Option.some
+          in
+          Ok (Handoff { url; reason; session_opts })
        | "resume" ->
          let%bind headless = bool_field ~default:true fields "headless" in
          Ok (Resume { headless })
@@ -254,10 +321,14 @@ module Request = struct
          let%bind selector = opt_string_field fields "selector" in
          let%bind annotate = bool_field ~default:false fields "annotate" in
          Ok (Screenshot { out_path; full_page; selector; annotate })
-       | "close" ->
-         let%bind shutdown = bool_field ~default:false fields "shutdown" in
-         Ok (Close { shutdown })
-       | other -> Error (sprintf "Unknown command %S." other))
+        | "close" ->
+          let%bind shutdown = bool_field ~default:false fields "shutdown" in
+          Ok (Close { shutdown })
+        | other -> Error (sprintf "Unknown command %S." other)
+      in
+      session, req
     | _ -> Error "Request must be a JSON object."
   ;;
+
+  let of_yojson json = Result.map (of_yojson_envelope json) ~f:snd
 end
