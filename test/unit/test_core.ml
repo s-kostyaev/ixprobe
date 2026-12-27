@@ -86,11 +86,30 @@ let%expect_test "A11y tree compression assigns refs and skips ignored wrappers" 
     refs=2 truncated=false |}]
 ;;
 
+let%expect_test "A11y tree compression preserves UTF-8 and escapes quotes" =
+  let ax =
+    Yojson.Safe.from_string
+      {|
+      [
+        {"nodeId":"1","ignored":false,"role":{"value":"RootWebArea"},"name":{"value":"App"},"childIds":["2","3"]},
+        {"nodeId":"2","ignored":false,"role":{"value":"link"},"name":{"value":"Привет — мир • © ⚡ \"ok\""},"backendDOMNodeId":30,"childIds":[]},
+        {"nodeId":"3","ignored":false,"role":{"value":"textbox"},"name":{"value":"Поиск"},"value":{"value":"тест\\1"},"backendDOMNodeId":31,"childIds":[]}
+      ]
+      |}
+  in
+  let snap = Ixprobe_core.A11y.compress ~interactive_only:true ax in
+  print_endline snap.outline;
+  [%expect {|
+    - link "Привет — мир • © ⚡ \"ok\"" [ref=e1]
+    - textbox "Поиск" [ref=e2]: "тест\\1" |}]
+;;
+
 let%expect_test "Protocol request JSON roundtrip" =
   let reqs =
     [ Ixprobe_protocol.Request.Open
         { url = "http://localhost:5173"
         ; viewport = Some { width = 1280; height = 800 }
+        ; headed = Some true
         }
     ; Handoff { url = Some "https://app.test/login"; reason = Some "SSO" }
     ; Resume { headless = true }

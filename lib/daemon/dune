@@ -2,6 +2,7 @@
  (name ixprobe_daemon)
  (public_name ixprobe.daemon)
  (libraries
+  unix
   core
   core_unix
   core_unix.sys_unix

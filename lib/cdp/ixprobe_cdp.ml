@@ -861,3 +861,53 @@ module Process_browser = struct
          ())
   ;;
 end
+
+module Plain_browser = struct
+  type t =
+    { process : Process.t
+    ; exited : Core_unix.Exit_or_signal.t Deferred.t
+    }
+
+  let is_exited t = Deferred.is_determined t.exited
+
+  let launch ~binary ~profile_dir ~viewport ?initial_url () =
+    let { Ixprobe_core.Viewport.width; height } = viewport in
+    Core_unix.mkdir_p ~perm:0o700 profile_dir;
+    let base_args =
+      [ "--user-data-dir=" ^ profile_dir
+      ; "--no-first-run"
+      ; "--no-default-browser-check"
+      ; "--password-store=basic"
+      ; sprintf "--window-size=%d,%d" width height
+      ]
+    in
+    let url_args =
+      match initial_url with
+      | Some u when not (String.is_empty u) -> [ u ]
+      | _ -> [ "about:blank" ]
+    in
+    match%bind Process.create ~prog:binary ~args:(base_args @ url_args) () with
+    | Error _ as err -> Deferred.return err
+    | Ok process ->
+      don't_wait_for (Reader.drain (Process.stdout process));
+      don't_wait_for (Reader.drain (Process.stderr process));
+      let exited = Process.wait process in
+      let%map () = Clock.after (Time_float.Span.of_ms 300.) in
+      if Deferred.is_determined exited
+      then Or_error.error_string "Browser exited immediately after launch."
+      else Ok { process; exited }
+  ;;
+
+  let stop t =
+    if Deferred.is_determined t.exited
+    then return ()
+    else (
+      Process.send_signal t.process Signal.term;
+      match%bind Clock.with_timeout (Time_float.Span.of_sec 5.) t.exited with
+      | `Result _ -> return ()
+      | `Timeout ->
+        Process.send_signal t.process Signal.kill;
+        let%map _ = t.exited in
+        ())
+  ;;
+end

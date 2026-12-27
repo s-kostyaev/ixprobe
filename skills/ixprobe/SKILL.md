@@ -14,11 +14,13 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
 
 1. **Open the page** (local dev server or any HTTP/HTTPS URL):
    ```console
-   ixprobe open "<url>" [--session <name>] [--viewport 1280x800]
+   ixprobe open "<url>" [--session <name>] [--viewport 1280x800] [--headed | --headless]
    ```
    Pass `--ephemeral` when you intentionally want a clean profile (for example
    testing `signup` or `empty-state`). Pass `--cdp http://127.0.0.1:9222` to
-   attach to an already-running browser.
+   attach to an already-running browser. You can switch a running managed
+   session between headless and headed mode at any time with `--headed` or
+   `--headless` while keeping its profile.
 
 2. **Run the deterministic sieve first (`check`)** before taking screenshots:
    ```console
@@ -76,16 +78,35 @@ When you hit a login screen, SSO redirect, MFA prompt, passkey, or human check:
    ```console
    ixprobe handoff [--session <name>] [--url "<login-url>"] --reason "Sign in required"
    ```
-   This opens a visible Chrome window on the exact same persistent session
-   profile.
+   For managed sessions, this closes any CDP browser and launches a **plain,
+   un-instrumented** visible Chrome window (with no `--remote-debugging-port`
+   attached) on the exact same persistent session profile so OAuth/SSO providers
+   (such as Google Sign-In) accept the browser and credentials stay completely
+   out of CDP. While in `awaiting_user` state, do not run `open`/`snapshot`
+   until after `resume`.
 2. Ask the user to sign in inside the opened browser window and tell you when
    done. Never ask the user to paste passwords or tokens into chat.
 3. Once the user confirms, run:
    ```console
-   ixprobe resume [--session <name>] --headless
+   ixprobe resume [--session <name>]
    ```
-   (Omit `--headless` if the user wants to keep watching the live window.)
-   Cookies and storage persist on that session profile for future runs.
+   By default `resume` cleanly closes the plain login window (flushing cookies
+   and storage to disk if still open) and relaunches the same profile in
+   **headless** mode under CDP. Pass `--headed` if you want to keep a visible
+   browser window. Cookies and storage persist on that session profile for
+   future runs.
+
+## Tips for external SPAs and bot-sensitive sites
+
+- **Headless 403 / JS challenge fallback:** some external sites (e.g. Reddit)
+  return HTTP `403` or a JS challenge to headless Chrome even with valid login
+  cookies. If `open` or `resume` hits a `403`, blank page, or challenge in
+  headless mode, switch to a visible window on the same persistent profile with
+  `ixprobe open "<url>" --headed --session <name>` (or `ixprobe resume --headed --session <name>`).
+- **Shadow DOM / Web Components / structured extraction:** on heavy SPAs where
+  `snapshot --interactive-only` repeats card links or hides Shadow DOM data,
+  use `ixprobe eval '<js>' --session <name>` to extract concise structured JSON
+  directly from the page.
 
 ## Error handling
 
