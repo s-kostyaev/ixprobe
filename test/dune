@@ -1,0 +1,10 @@
+(executable
+ (name mock_cdp)
+ (libraries core core_unix async async_unix yojson ixprobe.core)
+ (preprocess
+  (pps ppx_jane)))
+
+(cram
+ (deps
+  %{bin:ixprobe}
+  mock_cdp.exe))

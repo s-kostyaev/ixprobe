@@ -1,0 +1,16 @@
+(executable
+ (name main)
+ (public_name ixprobe)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  core_unix.sys_unix
+  async
+  async_unix
+  yojson
+  ixprobe.core
+  ixprobe.protocol
+  ixprobe.daemon)
+ (preprocess
+  (pps ppx_jane)))

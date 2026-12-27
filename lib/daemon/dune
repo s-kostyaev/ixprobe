@@ -1,0 +1,16 @@
+(library
+ (name ixprobe_daemon)
+ (public_name ixprobe.daemon)
+ (libraries
+  core
+  core_unix
+  core_unix.sys_unix
+  async
+  async_unix
+  yojson
+  ixprobe.core
+  ixprobe.protocol
+  ixprobe.probes
+  ixprobe.cdp)
+ (preprocess
+  (pps ppx_jane)))

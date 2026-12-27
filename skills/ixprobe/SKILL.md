@@ -1,0 +1,102 @@
+---
+name: ixprobe
+description: Inspect and verify live web UIs and frontend dev servers with the `ixprobe` CDP CLI (accessibility snapshots, real DOM input, computed/matched CSS inspection, deterministic layout/console/network checks, annotated screenshots, and interactive user login handoff). Use when building, debugging, or verifying frontend pages, layout, styles, interactions, or console/network errors without loading bloated browser MCP schemas.
+---
+
+# ixprobe
+
+Use `ixprobe` to drive and inspect a real system Chrome/Chromium/Brave browser
+via compact JSON commands. `ixprobe` keeps a warm per-session daemon with
+continuous console and network capture, writes screenshots to files rather than
+base64 stdout, and preserves auth state in persistent per-session profiles.
+
+## Canonical frontend verification loop
+
+1. **Open the page** (local dev server or any HTTP/HTTPS URL):
+   ```console
+   ixprobe open "<url>" [--session <name>] [--viewport 1280x800]
+   ```
+   Pass `--ephemeral` when you intentionally want a clean profile (for example
+   testing `signup` or `empty-state`). Pass `--cdp http://127.0.0.1:9222` to
+   attach to an already-running browser.
+
+2. **Run the deterministic sieve first (`check`)** before taking screenshots:
+   ```console
+   ixprobe check [--session <name>]
+   ```
+   Fix `console_errors`, `page_errors`, `failed_requests`,
+   `horizontal_overflow`, `broken_images`, `occluded_interactives`, and
+   `missing_labels` before spending vision tokens.
+
+3. **Discover interactive controls with `snapshot`**:
+   ```console
+   ixprobe snapshot --interactive-only [--session <name>]
+   ```
+   Use the returned short refs (`e1`, `e2`, …) for actions and inspection. If
+   the DOM changes after navigation or clicks, take a fresh `snapshot`.
+
+4. **Interact and read the built-in delta**:
+   ```console
+   ixprobe click e12 [--session <name>]
+   ixprobe fill e14 "value" [--session <name>]
+   ixprobe press Enter --target e14 [--session <name>]
+   ixprobe scroll --y 600 [--session <name>]
+   ```
+   Every action returns `url_changed`, `new_console_errors`, `new_page_errors`,
+   and `new_failed_requests`. Inspect details only when counts are non-zero:
+   ```console
+   ixprobe console --level error --since-last [--session <name>]
+   ixprobe network --failed --since-last [--session <name>]
+   ```
+
+5. **Inspect exact layout and CSS cascade when styling looks wrong**:
+   ```console
+   ixprobe inspect e12 [--session <name>]
+   ixprobe inspect ".header .cta" [--session <name>]
+   ```
+
+6. **Verify visually with screenshots**:
+   ```console
+   ixprobe screenshot [--annotate] [--full-page] [--selector e12] [--session <name>]
+   ```
+   Read the returned `path` using your image reader (in `ellama`: `read_file`
+   with `mode: "image"`). Test responsive breakpoints with
+   `ixprobe resize 375x812` followed by `ixprobe check` and `ixprobe screenshot`.
+
+7. **Clean up when finished** (or let the 15-minute idle watchdog close it):
+   ```console
+   ixprobe close [--session <name>]
+   ```
+
+## Authentication handoff (never ask for passwords)
+
+When you hit a login screen, SSO redirect, MFA prompt, passkey, or human check:
+
+1. Run:
+   ```console
+   ixprobe handoff [--session <name>] [--url "<login-url>"] --reason "Sign in required"
+   ```
+   This opens a visible Chrome window on the exact same persistent session
+   profile.
+2. Ask the user to sign in inside the opened browser window and tell you when
+   done. Never ask the user to paste passwords or tokens into chat.
+3. Once the user confirms, run:
+   ```console
+   ixprobe resume [--session <name>] --headless
+   ```
+   (Omit `--headless` if the user wants to keep watching the live window.)
+   Cookies and storage persist on that session profile for future runs.
+
+## Error handling
+
+Every failure returns `{"ok":false,"error":{"domain":"...","code":"...","message":"..."},"next":"..."}`
+with exit code `1`:
+
+- `environment`: system Chrome/Chromium/Brave missing (`--browser-bin` or
+  `IXPROBE_BROWSER_BIN`), sandbox/permission issue, or unreachable `--cdp` endpoint.
+- `contract`: invalid URL, viewport, session name, or unknown ref — follow the
+  returned `next` command (usually `ixprobe snapshot`).
+- `target`: navigation failure, element not found/detached, or JS eval exception.
+- `timeout`: page settle or CDP call timed out; check whether the dev server is
+  listening before retrying.
+- `protocol`: unexpected CDP/daemon frame; retry after `ixprobe close`.

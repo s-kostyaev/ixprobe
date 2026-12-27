@@ -1,0 +1,333 @@
+open! Core
+open! Async
+
+(* Offline mock CDP HTTP + RFC 6455 WebSocket server for deterministic CI cram tests. *)
+
+let sample_png_b64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+;;
+
+let assoc_find fields k = List.Assoc.find fields k ~equal:String.equal
+
+let string_field fields k =
+  match assoc_find fields k with
+  | Some (`String s) -> s
+  | _ -> ""
+;;
+
+let send_ws writer payload =
+  let frame = Ixprobe_core.Websocket.encode_frame ~opcode:Text payload in
+  Writer.write writer frame
+;;
+
+let send_cdp_result writer ~id ?session_id result =
+  let fields =
+    List.filter_opt
+      [ Some ("id", `Int id)
+      ; Option.map session_id ~f:(fun s -> "sessionId", `String s)
+      ; Some ("result", result)
+      ]
+  in
+  send_ws writer (Yojson.Safe.to_string (`Assoc fields))
+;;
+
+let send_cdp_event writer ?session_id ~method_ params =
+  let fields =
+    List.filter_opt
+      [ Option.map session_id ~f:(fun s -> "sessionId", `String s)
+      ; Some ("method", `String method_)
+      ; Some ("params", params)
+      ]
+  in
+  send_ws writer (Yojson.Safe.to_string (`Assoc fields))
+;;
+
+let run ~port_file =
+  let current_url = ref "about:blank" in
+  let current_title = ref "Blank" in
+  let listening_port = ref 0 in
+  let%bind server =
+    Tcp.Server.create
+      ~on_handler_error:`Ignore
+      Tcp.Where_to_listen.of_port_chosen_by_os
+      (fun _addr reader writer ->
+        let rec read_http_req acc =
+          match%bind Reader.read_line reader with
+          | `Eof -> return (List.rev acc)
+          | `Ok line ->
+            let clean = String.rstrip line ~drop:(Char.equal '\r') in
+            if String.is_empty clean
+            then return (List.rev acc)
+            else read_http_req (clean :: acc)
+        in
+        match%bind read_http_req [] with
+        | [] -> return ()
+        | req_line :: headers ->
+          let path =
+            match String.split req_line ~on:' ' with
+            | _ :: p :: _ -> p
+            | _ -> "/"
+          in
+          let ws_key =
+            List.find_map headers ~f:(fun h ->
+              match String.lsplit2 h ~on:':' with
+              | Some (k, v) when String.Caseless.equal (String.strip k) "sec-websocket-key" ->
+                Some (String.strip v)
+              | _ -> None)
+          in
+          (match ws_key with
+           | None ->
+             let port = !listening_port in
+             let body =
+               if String.equal path "/json/version"
+               then
+                 Yojson.Safe.to_string
+                   (`Assoc
+                     [ "Browser", `String "MockChrome/1.0"
+                     ; "webSocketDebuggerUrl", `String (sprintf "ws://127.0.0.1:%d/devtools/browser/mock" port)
+                     ])
+               else "[]"
+             in
+             Writer.writef
+               writer
+               "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+               (String.length body)
+               body;
+             Writer.flushed writer
+           | Some client_key ->
+             let accept = Ixprobe_core.Websocket.accept_key ~client_key in
+             Writer.writef
+               writer
+               "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n"
+               accept;
+             let%bind () = Writer.flushed writer in
+             let read_buf = Buffer.create 4096 in
+             let chunk = Bytes.create 65536 in
+             let handle_rpc text =
+               match Yojson.Safe.from_string text with
+               | `Assoc fields ->
+                 let id =
+                   match assoc_find fields "id" with
+                   | Some (`Int i) -> i
+                   | _ -> 0
+                 in
+                 let sid =
+                   match assoc_find fields "sessionId" with
+                   | Some (`String s) -> Some s
+                   | _ -> None
+                 in
+                 let method_ = string_field fields "method" in
+                 let params =
+                   match assoc_find fields "params" with
+                   | Some (`Assoc pf) -> pf
+                   | _ -> []
+                 in
+                 (match method_ with
+                  | "Target.getTargets" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      (`Assoc
+                        [ ( "targetInfos"
+                          , `List
+                              [ `Assoc
+                                  [ "targetId", `String "target-1"
+                                  ; "type", `String "page"
+                                  ; "url", `String !current_url
+                                  ]
+                              ] )
+                        ])
+                  | "Target.attachToTarget" ->
+                    send_cdp_result writer ~id (`Assoc [ "sessionId", `String "sess-1" ])
+                  | "Page.navigate" ->
+                    let u = string_field params "url" in
+                    current_url := u;
+                    current_title := "Mock Page";
+                    send_cdp_event
+                      writer
+                      ?session_id:sid
+                      ~method_:"Page.frameNavigated"
+                      (`Assoc [ "frame", `Assoc [ "url", `String u ] ]);
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [ "frameId", `String "f1" ])
+                  | "Accessibility.getFullAXTree" ->
+                    let nodes =
+                      `List
+                        [ `Assoc
+                            [ "nodeId", `String "1"
+                            ; "ignored", `Bool false
+                            ; "role", `Assoc [ "value", `String "RootWebArea" ]
+                            ; "name", `Assoc [ "value", `String !current_title ]
+                            ; "childIds", `List [ `String "2"; `String "3" ]
+                            ]
+                        ; `Assoc
+                            [ "nodeId", `String "2"
+                            ; "ignored", `Bool false
+                            ; "role", `Assoc [ "value", `String "heading" ]
+                            ; "name", `Assoc [ "value", `String "Demo Dashboard" ]
+                            ; "backendDOMNodeId", `Int 101
+                            ; "properties", `List [ `Assoc [ "name", `String "level"; "value", `Assoc [ "value", `Int 1 ] ] ]
+                            ; "childIds", `List []
+                            ]
+                        ; `Assoc
+                            [ "nodeId", `String "3"
+                            ; "ignored", `Bool false
+                            ; "role", `Assoc [ "value", `String "button" ]
+                            ; "name", `Assoc [ "value", `String "Save" ]
+                            ; "backendDOMNodeId", `Int 202
+                            ; "childIds", `List []
+                            ]
+                        ]
+                    in
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [ "nodes", nodes ])
+                  | "DOM.resolveNode" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      ?session_id:sid
+                      (`Assoc [ "object", `Assoc [ "objectId", `String "obj-202" ] ])
+                  | "DOM.requestNode" ->
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [ "nodeId", `Int 55 ])
+                  | "CSS.getMatchedStylesForNode" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      ?session_id:sid
+                      (`Assoc
+                        [ ( "matchedCSSRules"
+                          , `List
+                              [ `Assoc
+                                  [ ( "rule"
+                                    , `Assoc
+                                        [ "selectorList", `Assoc [ "text", `String ".btn-primary" ]
+                                        ; "style", `Assoc [ "cssText", `String "display: inline-flex; padding: 8px 16px;" ]
+                                        ] )
+                                  ]
+                              ] )
+                        ])
+                  | "Runtime.callFunctionOn" ->
+                    let decl = string_field params "functionDeclaration" in
+                    let value =
+                      if String.is_substring decl ~substring:"getBoundingClientRect" && String.is_substring decl ~substring:"computed"
+                      then
+                        `Assoc
+                          [ "tag", `String "button"
+                          ; "id", `String "save-btn"
+                          ; "classes", `List [ `String "btn-primary" ]
+                          ; "text", `String "Save"
+                          ; "bbox", `Assoc [ "x", `Int 10; "y", `Int 20; "width", `Int 100; "height", `Int 36 ]
+                          ; "in_viewport", `Bool true
+                          ; "computed", `Assoc [ "display", `String "inline-flex" ]
+                          ]
+                      else if String.is_substring decl ~substring:"r.left + r.width / 2"
+                      then `Assoc [ "x", `Float 60.; "y", `Float 38.; "width", `Float 100.; "height", `Float 36. ]
+                      else if String.is_substring decl ~substring:"w: r.width"
+                      then `Assoc [ "x", `Float 10.; "y", `Float 20.; "w", `Float 100.; "h", `Float 36. ]
+                      else `Bool true
+                    in
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [ "result", `Assoc [ "value", value ] ])
+                  | "Input.dispatchMouseEvent" ->
+                    if String.equal (string_field params "type") "mouseReleased"
+                    then (
+                      send_cdp_event
+                        writer
+                        ?session_id:sid
+                        ~method_:"Runtime.consoleAPICalled"
+                        (`Assoc
+                          [ "type", `String "error"
+                          ; "args", `List [ `Assoc [ "value", `String "Save handler threw TypeError" ] ]
+                          ]);
+                      send_cdp_event
+                        writer
+                        ?session_id:sid
+                        ~method_:"Network.requestWillBeSent"
+                        (`Assoc
+                          [ "requestId", `String "req-1"
+                          ; "request", `Assoc [ "url", `String "http://localhost:5173/api/save"; "method", `String "POST" ]
+                          ]);
+                      send_cdp_event
+                        writer
+                        ?session_id:sid
+                        ~method_:"Network.responseReceived"
+                        (`Assoc
+                          [ "requestId", `String "req-1"
+                          ; "response", `Assoc [ "url", `String "http://localhost:5173/api/save"; "status", `Int 500; "statusText", `String "Internal Server Error" ]
+                          ]);
+                      send_cdp_event
+                        writer
+                        ?session_id:sid
+                        ~method_:"Network.loadingFinished"
+                        (`Assoc [ "requestId", `String "req-1" ]));
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [])
+                  | "Runtime.evaluate" ->
+                    let expr = string_field params "expression" in
+                    let value =
+                      if String.equal expr "location.href"
+                      then `String !current_url
+                      else if String.is_prefix expr ~prefix:"document.title"
+                      then `String !current_title
+                      else if String.equal expr "document.readyState"
+                      then `String "complete"
+                      else if String.is_substring expr ~substring:"horizontal_overflow"
+                      then
+                        `Assoc
+                          [ "url", `String !current_url
+                          ; "title", `String !current_title
+                          ; "viewport", `Assoc [ "width", `Int 1280; "height", `Int 800 ]
+                          ; ( "horizontal_overflow"
+                            , `Assoc
+                                [ "overflow", `Bool false
+                                ; "scroll_width", `Int 1280
+                                ; "client_width", `Int 1280
+                                ; "overflow_px", `Int 0
+                                ; "offenders", `List []
+                                ] )
+                          ; "broken_images", `List []
+                          ; "occluded_interactives", `List []
+                          ; "zero_size_interactives", `List []
+                          ; "missing_labels", `List []
+                          ]
+                      else `String "eval-ok"
+                    in
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [ "result", `Assoc [ "value", value ] ])
+                  | "Page.captureScreenshot" ->
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [ "data", `String sample_png_b64 ])
+                  | _ -> send_cdp_result writer ~id ?session_id:sid (`Assoc []))
+               | _ -> ()
+             in
+             let rec drain () =
+               match Ixprobe_core.Websocket.decode_one (Buffer.contents read_buf) with
+               | Ok (`Frame (frame, rest)) ->
+                 Buffer.clear read_buf;
+                 Buffer.add_string read_buf rest;
+                 (match frame.opcode with
+                  | Text -> handle_rpc frame.payload
+                  | Ping ->
+                    let pong = Ixprobe_core.Websocket.encode_frame ~opcode:Pong frame.payload in
+                    Writer.write writer pong
+                  | Close -> ()
+                  | _ -> ());
+                 drain ()
+               | Ok `Need_more | Error _ -> ()
+             in
+             let rec loop () =
+               match%bind Reader.read reader chunk with
+               | `Eof -> return ()
+               | `Ok n ->
+                 Buffer.add_subbytes read_buf chunk ~pos:0 ~len:n;
+                 drain ();
+                 let%bind () = Writer.flushed writer in
+                 loop ()
+             in
+             loop ()))
+  in
+  let port = Tcp.Server.listening_on server in
+  listening_port := port;
+  Out_channel.write_all port_file ~data:(Int.to_string port ^ "\n");
+  Deferred.never ()
+;;
+
+let () =
+  let port_file = (Sys.get_argv ()).(1) in
+  don't_wait_for (run ~port_file);
+  never_returns (Scheduler.go ())
+;;

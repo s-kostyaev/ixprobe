@@ -1,0 +1,231 @@
+# ixprobe design
+
+Status: v0.1
+
+## Purpose
+
+`ixprobe` is a native OCaml command-line browser inspection and UI verification
+tool for AI agents. It talks directly to a system Chrome, Chromium, or Brave
+browser over the Chrome DevTools Protocol (CDP), without requiring Node.js,
+Python, Playwright, or bloated multi-tool MCP schemas.
+
+Agents use one compact CLI and a bundled progressive-disclosure skill
+(`skills/ixprobe/SKILL.md`) to open pages, inspect accessibility trees, read
+computed and matched CSS rules, run deterministic layout/console/network checks,
+capture screenshots to files, and hand off authentication to the user in a
+visible browser window without ever handling user credentials.
+
+## Goals
+
+- Keep agent context small: one CLI + `SKILL.md` instead of dozens of MCP tool
+  definitions; bounded JSON envelopes on stdout; file paths instead of inline
+  base64 images.
+- Work against both local dev servers and external web sites (no artificial
+  localhost-only block).
+- Persist authentication naturally across runs via per-session Chrome profiles,
+  while supporting clean ephemeral profiles and live Chrome attach.
+- Support zero-friction user login handoff (`ixprobe handoff` → user signs in →
+  `ixprobe resume`) so passwords, passkeys, SSO, and MFA never enter agent
+  context.
+- Catch the majority of frontend bugs deterministically (`ixprobe check`) before
+  spending vision tokens on screenshots.
+- Remain fast across multi-step UI journeys via a per-session Unix-socket daemon
+  with an automatic idle watchdog.
+- Stay fully testable offline in CI via a pure core and an in-process mock CDP
+  WebSocket server.
+
+## Non-goals
+
+- `ixprobe` never invokes an LLM.
+- `ixprobe` does not bypass CAPTCHAs, stealth-evade bot protections, or store
+  plaintext user passwords.
+- `ixprobe` does not require installing a separate browser bundle when system
+  Chrome, Chromium, or Brave is present.
+
+## Architecture
+
+```text
+ixprobe CLI (bin/main.ml)
+  │  JSON line over Unix domain socket
+  ▼
+ixprobe daemon (lib/daemon/) — per-session, flock-guarded, idle watchdog
+  │  RFC 6455 WebSocket (CDP JSON-RPC)
+  ▼
+System Chrome / Chromium / Brave (headless, headed, or --cdp attached)
+```
+
+### Layer separation
+
+- `lib/core/` — pure OCaml, zero Async/filesystem/network I/O:
+  - session slug validation (`[a-z0-9]`, hyphens, 1–63 bytes);
+  - RFC 6455 WebSocket client handshake (pure SHA-1 + Base64) and frame
+    encoding/decoding (masked client frames, fragmented server frames, ping/pong,
+    close);
+  - CDP JSON-RPC encoding/decoding;
+  - accessibility tree compression (`Accessibility.getFullAXTree` → compact
+    outline with `e1`, `e2`, … refs and `ref -> backendDOMNodeId` mapping);
+  - bounded response envelopes (`ok`, `result`, `error`, `next`) and failure
+    domain classification (`contract`, `environment`, `target`, `timeout`,
+    `protocol`).
+- `lib/protocol/` — versioned `ixprobe.v1` JSON request/response schema between
+  CLI and daemon.
+- `lib/probes/` — browser-side JavaScript probes (`check.js`, `annotate.js`),
+  embedded as OCaml string constants at build time via Dune.
+- `lib/cdp/` — Async WebSocket client over `Async.Tcp`, browser binary discovery
+  and process launcher, `/json/version` and `/json/list` HTTP discovery for
+  `--cdp`, and bounded ring buffers with monotonic `event_seq` for console and
+  network events.
+- `lib/daemon/` — Unix-socket server (`daemon.sock`), exclusive lifecycle lock,
+  idle watchdog (default 900s, `0` disables), persistent/ephemeral profile
+  management, active page target and `ref` table, and `handoff`/`resume`
+  transitions.
+
+## Sessions, profiles, and authentication handoff
+
+State root resolution order:
+1. `IXPROBE_STATE_DIR`
+2. `$XDG_STATE_HOME/ixprobe`
+3. macOS: `~/Library/Application Support/ixprobe`; Linux: `~/.local/state/ixprobe`
+
+Each named `--session <slug>` (default `default`) owns:
+
+```text
+<state-dir>/sessions/<slug>/
+├── lifecycle.lock
+├── daemon.sock
+├── state.json
+└── artifacts/
+```
+
+Profile modes are orthogonal and explicit:
+
+1. **Persistent session profile (default):**
+   `<state-dir>/profiles/<slug>`. Cookies, `localStorage`, and `IndexedDB`
+   survive restarts and headless/headed switches. Modern Chrome (≥ 136) rejects
+   `--remote-debugging-port` on the system default `User Data` directory; a
+   dedicated per-session profile avoids both that restriction and lock
+   contention with the user's personal browser.
+2. **Ephemeral clean profile (`--ephemeral`):**
+   A fresh temporary directory removed on `close` or idle shutdown, for clean
+   `signup`/`empty-state`/CI testing.
+3. **Explicit profile directory (`--profile-dir <path>`):**
+   Any user-chosen dedicated Chrome profile directory.
+4. **Live browser attach (`--cdp <http://host:port | ws://...>`):**
+   Attaches directly to an already-running Chrome instance without launching or
+   killing it on `close`.
+
+### Agent-driven user login handoff
+
+When an agent encounters authentication (login screen, SSO, MFA, passkey, or a
+human check), it invokes:
+
+```console
+ixprobe handoff [--session <slug>] [--url <url>] [--reason <text>]
+```
+
+`handoff` flushes and stops any headless browser for that session, relaunches a
+**visible (`headed`)** Chrome window on the exact same persistent profile
+directory navigated to the target (or current) URL with CDP still attached, and
+returns immediately with `state: "awaiting_user"` and a `next` instruction to
+ask the user to sign in.
+
+Once the user confirms sign-in, the agent runs:
+
+```console
+ixprobe resume [--session <slug>] [--headless]
+```
+
+Without `--headless`, `resume` reports the live post-login URL/title in the
+already-open headed window and clears `awaiting_user`. With `--headless`, it
+captures the current post-login URL, closes the visible window cleanly so
+session state flushes to disk, relaunches headless Chrome on the same profile at
+that exact URL, and returns the live page summary. No credentials ever pass
+through the agent.
+
+## Commands (v0.1)
+
+Every command prints one bounded JSON envelope:
+
+```json
+{"ok":true,"result":{...}}
+```
+
+or on failure (exit code 1):
+
+```json
+{"ok":false,"error":{"domain":"target","code":"ELEMENT_NOT_FOUND","message":"..."},"next":"ixprobe snapshot --session default"}
+```
+
+Commands:
+
+- `ixprobe about` — name and version.
+- `ixprobe open <url> [--session S] [--headed] [--ephemeral] [--profile-dir P] [--cdp URL] [--browser-bin P] [--viewport WxH] [--idle-timeout SEC]`
+- `ixprobe reload [--session S]`
+- `ixprobe resize <WxH> [--session S]`
+- `ixprobe handoff [--session S] [--url URL] [--reason TEXT]`
+- `ixprobe resume [--session S] [--headless]`
+- `ixprobe snapshot [--session S] [--interactive-only] [--max-nodes N] [--out PATH]`
+- `ixprobe inspect <ref|css> [--session S]`
+- `ixprobe click <ref|css> [--session S]`
+- `ixprobe fill <ref|css> <value> [--session S]`
+- `ixprobe press <key> [--target <ref|css>] [--session S]`
+- `ixprobe scroll [--x N] [--y N] [--target <ref|css>] [--session S]`
+- `ixprobe eval <js> [--session S]`
+- `ixprobe check [--session S]`
+- `ixprobe console [--session S] [--level error|warn|all] [--since-last] [--limit N]`
+- `ixprobe network [--session S] [--failed] [--since-last] [--limit N]`
+- `ixprobe screenshot [--session S] [--out PATH] [--full-page] [--selector <ref|css>] [--annotate]`
+- `ixprobe status [--session S]`
+- `ixprobe close [--session S]`
+
+### Compound action deltas
+
+`open`, `reload`, `click`, `fill`, `press`, and `scroll` record the daemon's
+monotonic `event_seq` before acting, perform a bounded settle wait, and return
+the action delta directly in `result`:
+
+- `url`, `previous_url`, `url_changed`
+- `new_console_errors`, `new_page_errors`, `new_failed_requests`
+- bounded previews of any new error messages / failed URLs
+
+This prevents agents from spending extra turns polling `console` and `network`
+after every interaction.
+
+### Deterministic UI sieve (`check`)
+
+`ixprobe check` runs a deterministic in-page probe combined with daemon console
+and network buffers to report concrete findings without invoking a vision model:
+
+- `console_errors` and uncaught `page_errors`;
+- `failed_requests` (HTTP `>= 400` or network load failures);
+- `horizontal_overflow` (`documentElement.scrollWidth > clientWidth`);
+- `broken_images` (`img.complete && img.naturalWidth === 0`);
+- `occluded_interactives` (visible clickable controls whose center hits an
+  unrelated element via `document.elementsFromPoint`);
+- `zero_size_interactives` and `missing_labels` (buttons/inputs lacking an
+  accessible name).
+
+### Screenshots and annotation
+
+`ixprobe screenshot` calls CDP `Page.captureScreenshot`, writes raw PNG bytes
+to `--out` (or `<session>/artifacts/screenshot-<timestamp>.png`), computes
+SHA-256, and returns `{path, bytes, sha256, width, height, annotated}`. When
+`--annotate` is passed, `annotate.js` draws temporary numbered badges (`e1`,
+`e2`, …) over the current snapshot refs before capture and removes them in a
+`finally` block. Agents inspect the saved PNG with their image reader (such as
+`ellama`'s `read_file` with `mode: "image"`).
+
+## Testing strategy
+
+1. **Level 1 (Static):** `dune build @install` and `harness_audit.py --strict`.
+2. **Level 2 (Offline CI invariants, no browser):**
+   - `ppx_expect` unit tests covering SHA-1, Base64, RFC 6455 framing, A11y
+     tree compression, slug validation, and error envelopes;
+   - in-process `mock_cdp` WebSocket server + cram tests exercising CLI →
+     Unix-socket daemon → CDP WebSocket → `open`/`snapshot`/`click` (with
+     console/network deltas)/`inspect`/`check`/`screenshot`/`handoff`/`resume`/
+     `close`.
+3. **Level 3 (Live Chrome smoke test, `make live-test`):**
+   - local fixture HTTP server with deliberate layout, occlusion, broken-image,
+     console, network, and cookie-auth pages verified against real system
+     Chrome.

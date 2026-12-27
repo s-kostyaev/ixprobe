@@ -1,0 +1,4 @@
+(install
+ (section share)
+ (files
+  (ixprobe/SKILL.md as skills/ixprobe/SKILL.md)))

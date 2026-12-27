@@ -1,0 +1,863 @@
+open! Core
+open! Async
+
+module Url_parts = struct
+  type t =
+    { scheme : string
+    ; host : string
+    ; port : int
+    ; path : string
+    }
+
+  let parse raw =
+    let trimmed = String.strip raw in
+    let scheme, rest =
+      if String.is_prefix trimmed ~prefix:"ws://"
+      then "ws", String.drop_prefix trimmed 5
+      else if String.is_prefix trimmed ~prefix:"http://"
+      then "http", String.drop_prefix trimmed 7
+      else "", ""
+    in
+    if String.is_empty scheme
+    then Error (sprintf "Unsupported CDP URL %S (expected ws:// or http://)." raw)
+    else (
+      let host_port, path =
+        match String.lsplit2 rest ~on:'/' with
+        | Some (hp, p) -> hp, "/" ^ p
+        | None -> rest, "/"
+      in
+      let host, port_opt =
+        match String.rsplit2 host_port ~on:':' with
+        | Some (h, p) -> h, Int.of_string_opt p
+        | None -> host_port, Some 80
+      in
+      match port_opt with
+      | Some port when (not (String.is_empty host)) && port > 0 && port <= 65535 ->
+        Ok { scheme; host; port; path }
+      | _ -> Error (sprintf "Invalid host or port in CDP URL %S." raw))
+  ;;
+end
+
+let http_get ~host ~port ~path =
+  let where = Tcp.Where_to_connect.of_host_and_port { Host_and_port.host; port } in
+  Monitor.try_with_or_error (fun () ->
+    Tcp.with_connection where (fun _sock reader writer ->
+      Writer.writef
+        writer
+        "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n"
+        path
+        host
+        port;
+      let%bind () = Writer.flushed writer in
+      let%map raw = Reader.contents reader in
+      match String.substr_index raw ~pattern:"\r\n\r\n" with
+      | None -> failwith "Malformed HTTP response from CDP endpoint."
+      | Some idx ->
+        let head = String.prefix raw idx in
+        let body = String.drop_prefix raw (idx + 4) in
+        let status_line =
+          String.split_lines head |> List.hd |> Option.value ~default:""
+        in
+        let ok = String.is_substring status_line ~substring:" 200 " in
+        if not ok
+        then failwithf "CDP HTTP %s returned: %s" path status_line ()
+        else body))
+;;
+
+let discover_ws_url cdp_endpoint =
+  let trimmed = String.strip cdp_endpoint in
+  if String.is_prefix trimmed ~prefix:"ws://"
+  then Deferred.Or_error.return trimmed
+  else (
+    match Url_parts.parse trimmed with
+    | Error msg -> Deferred.Or_error.error_string msg
+    | Ok { host; port; _ } ->
+      let%bind body = http_get ~host ~port ~path:"/json/version" in
+      (match body with
+       | Error _ as err -> Deferred.return err
+       | Ok body ->
+         Deferred.return
+           (Or_error.try_with (fun () ->
+              match Yojson.Safe.from_string body with
+              | `Assoc fields ->
+                (match
+                   List.Assoc.find
+                     fields
+                     "webSocketDebuggerUrl"
+                     ~equal:String.equal
+                 with
+                 | Some (`String ws) -> ws
+                 | _ ->
+                   failwith "CDP /json/version omitted webSocketDebuggerUrl.")
+              | _ -> failwith "CDP /json/version did not return a JSON object."))))
+;;
+
+module Browser_binary = struct
+  let macos_candidates =
+    [ "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    ; "/Applications/Chromium.app/Contents/MacOS/Chromium"
+    ; "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+    ; "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"
+    ]
+  ;;
+
+  let path_candidates =
+    [ "google-chrome"
+    ; "google-chrome-stable"
+    ; "chromium"
+    ; "chromium-browser"
+    ; "brave-browser"
+    ]
+  ;;
+
+  let is_executable path =
+    match Core_unix.access path [ `Exists; `Exec ] with
+    | Ok () -> true
+    | Error _ -> false
+  ;;
+
+  let find_in_path name =
+    let dirs =
+      Sys.getenv "PATH"
+      |> Option.value ~default:""
+      |> String.split ~on:':'
+      |> List.filter ~f:(Fn.non String.is_empty)
+    in
+    List.find_map dirs ~f:(fun dir ->
+      let candidate = Filename.concat dir name in
+      if is_executable candidate then Some candidate else None)
+  ;;
+
+  let resolve ?explicit () =
+    let explicit_opt =
+      Option.first_some
+        explicit
+        (Sys.getenv "IXPROBE_BROWSER_BIN"
+         |> Option.bind ~f:(fun s ->
+           let s = String.strip s in
+           if String.is_empty s then None else Some s))
+    in
+    match explicit_opt with
+    | Some p ->
+      if is_executable p
+      then Ok p
+      else
+        (match find_in_path p with
+         | Some found -> Ok found
+         | None ->
+           Error
+             (sprintf
+                "Configured browser binary %S was not found or is not executable."
+                p))
+    | None ->
+      (match List.find macos_candidates ~f:is_executable with
+       | Some p -> Ok p
+       | None ->
+         (match List.find_map path_candidates ~f:find_in_path with
+          | Some p -> Ok p
+          | None ->
+            Error
+              "No system Chrome, Chromium, or Brave binary found. Install \
+               Chrome/Chromium or pass --browser-bin / IXPROBE_BROWSER_BIN."))
+  ;;
+end
+
+module Events = struct
+  type console_entry =
+    { seq : int
+    ; kind : string
+    ; level : string
+    ; text : string
+    }
+
+  type network_entry =
+    { seq : int
+    ; url : string
+    ; method_ : string
+    ; status : int
+    ; failed : bool
+    ; error_text : string
+    }
+
+  type t =
+    { mutable next_seq : int
+    ; console : console_entry Queue.t
+    ; network : network_entry Queue.t
+    ; inflight : (string, string * string * int * string) Hashtbl.t
+    ; mutable current_url : string
+    ; mutable last_console_seq : int
+    ; mutable last_network_seq : int
+    }
+
+  let max_entries = 500
+
+  let create () =
+    { next_seq = 0
+    ; console = Queue.create ()
+    ; network = Queue.create ()
+    ; inflight = String.Table.create ()
+    ; current_url = "about:blank"
+    ; last_console_seq = 0
+    ; last_network_seq = 0
+    }
+  ;;
+
+  let push_bounded q item =
+    Queue.enqueue q item;
+    while Queue.length q > max_entries do
+      ignore (Queue.dequeue q)
+    done
+  ;;
+
+  let next_seq t =
+    t.next_seq <- t.next_seq + 1;
+    t.next_seq
+  ;;
+
+  let seq t = t.next_seq
+  let inflight_count t = Hashtbl.length t.inflight
+  let current_url t = t.current_url
+  let set_current_url t url = t.current_url <- url
+
+  let assoc_find fields k = List.Assoc.find fields k ~equal:String.equal
+
+  let string_field fields k =
+    match assoc_find fields k with
+    | Some (`String s) -> s
+    | _ -> ""
+  ;;
+
+  let int_field fields k =
+    match assoc_find fields k with
+    | Some (`Int i) -> i
+    | _ -> 0
+  ;;
+
+  let format_remote_object = function
+    | `Assoc fields ->
+      (match assoc_find fields "value" with
+       | Some (`String s) -> s
+       | Some (`Int i) -> Int.to_string i
+       | Some (`Float f) -> Float.to_string f
+       | Some (`Bool b) -> Bool.to_string b
+       | Some `Null -> "null"
+       | _ ->
+         let desc = string_field fields "description" in
+         if not (String.is_empty desc)
+         then desc
+         else string_field fields "type")
+    | other -> Yojson.Safe.to_string other
+  ;;
+
+  let handle_event t ~method_ ~params =
+    match params with
+    | `Assoc fields ->
+      (match method_ with
+       | "Runtime.consoleAPICalled" ->
+         let level =
+           match string_field fields "type" with
+           | "warning" -> "warn"
+           | "" -> "log"
+           | other -> other
+         in
+         let text =
+           match assoc_find fields "args" with
+           | Some (`List args) ->
+             List.map args ~f:format_remote_object |> String.concat ~sep:" "
+           | _ -> ""
+         in
+         let text = Ixprobe_core.Utf8.truncate_bytes text ~max_bytes:600 in
+         let seq = next_seq t in
+         push_bounded t.console { seq; kind = "console"; level; text }
+       | "Runtime.exceptionThrown" ->
+         let text =
+           match assoc_find fields "exceptionDetails" with
+           | Some (`Assoc ed) ->
+             let base = string_field ed "text" in
+             let exc_desc =
+               match assoc_find ed "exception" with
+               | Some (`Assoc ex) -> string_field ex "description"
+               | _ -> ""
+             in
+             if String.is_empty exc_desc
+             then base
+             else if String.is_empty base
+             then exc_desc
+             else base ^ ": " ^ exc_desc
+           | _ -> "Uncaught exception"
+         in
+         let text = Ixprobe_core.Utf8.truncate_bytes text ~max_bytes:600 in
+         let seq = next_seq t in
+         push_bounded t.console { seq; kind = "pageerror"; level = "error"; text }
+       | "Network.requestWillBeSent" ->
+         let req_id = string_field fields "requestId" in
+         (match assoc_find fields "request" with
+          | Some (`Assoc rf) when not (String.is_empty req_id) ->
+            let url = string_field rf "url" in
+            let meth =
+              match string_field rf "method" with
+              | "" -> "GET"
+              | m -> m
+            in
+            Hashtbl.set t.inflight ~key:req_id ~data:(url, meth, 0, "")
+          | _ -> ())
+       | "Network.responseReceived" ->
+         let req_id = string_field fields "requestId" in
+         (match assoc_find fields "response" with
+          | Some (`Assoc rf) when not (String.is_empty req_id) ->
+            let status = int_field rf "status" in
+            let url = string_field rf "url" in
+            let status_text = string_field rf "statusText" in
+            let prev_url, prev_meth =
+              match Hashtbl.find t.inflight req_id with
+              | Some (u, m, _, _) -> u, m
+              | None -> url, "GET"
+            in
+            let final_url = if String.is_empty url then prev_url else url in
+            Hashtbl.set
+              t.inflight
+              ~key:req_id
+              ~data:(final_url, prev_meth, status, status_text)
+          | _ -> ())
+       | "Network.loadingFinished" ->
+         let req_id = string_field fields "requestId" in
+         (match Hashtbl.find_and_remove t.inflight req_id with
+          | Some (url, method_, status, status_text) ->
+            let seq = next_seq t in
+            let failed = status >= 400 in
+            push_bounded
+              t.network
+              { seq
+              ; url = Ixprobe_core.Utf8.truncate_bytes url ~max_bytes:400
+              ; method_
+              ; status
+              ; failed
+              ; error_text = if failed then status_text else ""
+              }
+          | None -> ())
+       | "Network.loadingFailed" ->
+         let req_id = string_field fields "requestId" in
+         let err = string_field fields "errorText" in
+         let canceled =
+           match assoc_find fields "canceled" with
+           | Some (`Bool true) -> true
+           | _ -> false
+         in
+         (match Hashtbl.find_and_remove t.inflight req_id with
+          | Some (url, method_, status, _) ->
+            if not canceled
+            then (
+              let seq = next_seq t in
+              push_bounded
+                t.network
+                { seq
+                ; url = Ixprobe_core.Utf8.truncate_bytes url ~max_bytes:400
+                ; method_
+                ; status
+                ; failed = true
+                ; error_text = Ixprobe_core.Utf8.truncate_bytes err ~max_bytes:200
+                })
+          | None -> ())
+       | "Page.frameNavigated" ->
+         (match assoc_find fields "frame" with
+          | Some (`Assoc ff) ->
+            let is_main =
+              match assoc_find ff "parentId" with
+              | None | Some `Null | Some (`String "") -> true
+              | _ -> false
+            in
+            if is_main
+            then (
+              let url = string_field ff "url" in
+              if not (String.is_empty url) then t.current_url <- url)
+          | _ -> ())
+       | _ -> ())
+    | _ -> ()
+  ;;
+
+  let delta_since t ~since_seq =
+    let console_errs = ref [] in
+    let page_errs = ref [] in
+    Queue.iter t.console ~f:(fun e ->
+      if e.seq > since_seq && String.equal e.level "error"
+      then
+        if String.equal e.kind "pageerror"
+        then page_errs := e.text :: !page_errs
+        else console_errs := e.text :: !console_errs);
+    let failed_reqs = ref [] in
+    Queue.iter t.network ~f:(fun n ->
+      if n.seq > since_seq && n.failed
+      then
+        failed_reqs :=
+          `Assoc
+            [ "method", `String n.method_
+            ; "url", `String n.url
+            ; "status", `Int n.status
+            ; "error", `String n.error_text
+            ]
+          :: !failed_reqs);
+    let console_errs = List.rev !console_errs in
+    let page_errs = List.rev !page_errs in
+    let failed_reqs = List.rev !failed_reqs in
+    `Assoc
+      [ "new_console_errors", `Int (List.length console_errs)
+      ; "new_page_errors", `Int (List.length page_errs)
+      ; "new_failed_requests", `Int (List.length failed_reqs)
+      ; ( "console_error_previews"
+        , `List (List.take console_errs 5 |> List.map ~f:(fun s -> `String s)) )
+      ; ( "page_error_previews"
+        , `List (List.take page_errs 5 |> List.map ~f:(fun s -> `String s)) )
+      ; "failed_request_previews", `List (List.take failed_reqs 5)
+      ]
+  ;;
+
+  let console_list t ~level ~since_last ~limit =
+    let min_seq = if since_last then t.last_console_seq else 0 in
+    let matches_level l =
+      match String.lowercase level with
+      | "all" | "" -> true
+      | "error" -> String.equal l "error"
+      | "warn" -> String.equal l "warn" || String.equal l "error"
+      | other -> String.equal l other
+    in
+    let items =
+      Queue.to_list t.console
+      |> List.filter ~f:(fun e -> e.seq > min_seq && matches_level e.level)
+    in
+    t.last_console_seq <- t.next_seq;
+    let total = List.length items in
+    let kept =
+      if total <= limit then items else List.drop items (total - limit)
+    in
+    ( total
+    , List.map kept ~f:(fun e ->
+        `Assoc
+          [ "seq", `Int e.seq
+          ; "kind", `String e.kind
+          ; "level", `String e.level
+          ; "text", `String e.text
+          ]) )
+  ;;
+
+  let network_list t ~failed_only ~since_last ~limit =
+    let min_seq = if since_last then t.last_network_seq else 0 in
+    let items =
+      Queue.to_list t.network
+      |> List.filter ~f:(fun n -> n.seq > min_seq && ((not failed_only) || n.failed))
+    in
+    t.last_network_seq <- t.next_seq;
+    let total = List.length items in
+    let kept =
+      if total <= limit then items else List.drop items (total - limit)
+    in
+    ( total
+    , List.map kept ~f:(fun n ->
+        `Assoc
+          [ "seq", `Int n.seq
+          ; "method", `String n.method_
+          ; "url", `String n.url
+          ; "status", `Int n.status
+          ; "failed", `Bool n.failed
+          ; "error", `String n.error_text
+          ]) )
+  ;;
+
+  let all_errors t =
+    let c_errs =
+      Queue.to_list t.console
+      |> List.filter ~f:(fun e ->
+        String.equal e.level "error" && String.equal e.kind "console")
+      |> List.map ~f:(fun e -> e.text)
+    in
+    let p_errs =
+      Queue.to_list t.console
+      |> List.filter ~f:(fun e -> String.equal e.kind "pageerror")
+      |> List.map ~f:(fun e -> e.text)
+    in
+    let net_errs =
+      Queue.to_list t.network
+      |> List.filter ~f:(fun n -> n.failed)
+      |> List.map ~f:(fun n ->
+        `Assoc
+          [ "method", `String n.method_
+          ; "url", `String n.url
+          ; "status", `Int n.status
+          ; "error", `String n.error_text
+          ])
+    in
+    c_errs, p_errs, net_errs
+  ;;
+end
+
+module Client = struct
+  type t =
+    { writer : Writer.t
+    ; mutable closed : bool
+    ; mutable next_id : int
+    ; pending : (int, (Yojson.Safe.t, string) Result.t Ivar.t) Hashtbl.t
+    ; events : Events.t
+    ; closed_ivar : unit Ivar.t
+    }
+
+  let random_mask () =
+    let b = Bytes.create 4 in
+    for i = 0 to 3 do
+      Bytes.set b i (Char.of_int_exn (Random.int 256))
+    done;
+    Bytes.to_string b
+  ;;
+
+  let random_ws_key () =
+    let b = Bytes.create 16 in
+    for i = 0 to 15 do
+      Bytes.set b i (Char.of_int_exn (Random.int 256))
+    done;
+    Ixprobe_core.Base64.encode (Bytes.to_string b)
+  ;;
+
+  let fail_all_pending t reason =
+    Hashtbl.iter t.pending ~f:(fun iv -> Ivar.fill_if_empty iv (Error reason));
+    Hashtbl.clear t.pending;
+    t.closed <- true;
+    Ivar.fill_if_empty t.closed_ivar ()
+  ;;
+
+  let send_frame t ~opcode payload =
+    if t.closed || Writer.is_closed t.writer
+    then ()
+    else (
+      let frame =
+        Ixprobe_core.Websocket.encode_frame ~mask:(random_mask ()) ~opcode payload
+      in
+      Writer.write t.writer frame)
+  ;;
+
+  let handle_text_message t text =
+    match Or_error.try_with (fun () -> Yojson.Safe.from_string text) with
+    | Error _ -> ()
+    | Ok (`Assoc fields) ->
+      let assoc_find k = List.Assoc.find fields k ~equal:String.equal in
+      (match assoc_find "id" with
+       | Some (`Int id) ->
+         (match Hashtbl.find_and_remove t.pending id with
+          | None -> ()
+          | Some iv ->
+            (match assoc_find "error" with
+             | Some err ->
+               let msg =
+                 match err with
+                 | `Assoc ef ->
+                   (match List.Assoc.find ef "message" ~equal:String.equal with
+                    | Some (`String m) -> m
+                    | _ -> Yojson.Safe.to_string err)
+                 | _ -> Yojson.Safe.to_string err
+               in
+               Ivar.fill_if_empty iv (Error msg)
+             | None ->
+               let result = assoc_find "result" |> Option.value ~default:(`Assoc []) in
+               Ivar.fill_if_empty iv (Ok result)))
+       | _ ->
+         (match assoc_find "method" with
+          | Some (`String method_) ->
+            let params = assoc_find "params" |> Option.value ~default:(`Assoc []) in
+            Events.handle_event t.events ~method_ ~params
+          | _ -> ()))
+    | Ok _ -> ()
+  ;;
+
+  let read_headers reader =
+    let buf = Buffer.create 512 in
+    let rec loop () =
+      match%bind Reader.read_line reader with
+      | `Eof -> return (Error "EOF while reading WebSocket handshake.")
+      | `Ok line ->
+        let clean = String.rstrip line ~drop:(Char.equal '\r') in
+        if String.is_empty clean
+        then return (Ok (Buffer.contents buf))
+        else (
+          Buffer.add_string buf clean;
+          Buffer.add_char buf '\n';
+          if Buffer.length buf > 16384
+          then return (Error "WebSocket handshake headers too large.")
+          else loop ())
+    in
+    loop ()
+  ;;
+
+  let connect ~ws_url ~events =
+    match Url_parts.parse ws_url with
+    | Error msg -> Deferred.Or_error.error_string msg
+    | Ok { scheme; host; port; path } ->
+      if not (String.equal scheme "ws")
+      then Deferred.Or_error.errorf "Expected ws:// URL, got %S" ws_url
+      else (
+        let where =
+          Tcp.Where_to_connect.of_host_and_port { Host_and_port.host; port }
+        in
+        match%bind
+          Monitor.try_with_or_error (fun () -> Tcp.connect where)
+        with
+        | Error _ as err -> Deferred.return err
+        | Ok (_sock, reader, writer) ->
+          let key = random_ws_key () in
+          let expected_accept = Ixprobe_core.Websocket.accept_key ~client_key:key in
+          Writer.writef
+            writer
+            "GET %s HTTP/1.1\r\n\
+             Host: %s:%d\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: %s\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+            path
+            host
+            port
+            key;
+          let%bind () = Writer.flushed writer in
+          (match%bind read_headers reader with
+           | Error msg ->
+             let%bind () = Writer.close writer in
+             let%map () = Reader.close reader in
+             Or_error.error_string msg
+           | Ok headers ->
+             let lines = String.split_lines headers in
+             let status_ok =
+               match lines with
+               | first :: _ -> String.is_substring first ~substring:" 101"
+               | [] -> false
+             in
+             let accept_ok =
+               List.exists lines ~f:(fun line ->
+                 match String.lsplit2 line ~on:':' with
+                 | Some (k, v) ->
+                   String.Caseless.equal (String.strip k) "sec-websocket-accept"
+                   && String.equal (String.strip v) expected_accept
+                 | None -> false)
+             in
+             if not (status_ok && accept_ok)
+             then (
+               let%bind () = Writer.close writer in
+               let%map () = Reader.close reader in
+               Or_error.errorf "WebSocket handshake rejected by %s" ws_url)
+             else (
+               let t =
+                 { writer
+                 ; closed = false
+                 ; next_id = 0
+                 ; pending = Int.Table.create ()
+                 ; events
+                 ; closed_ivar = Ivar.create ()
+                 }
+               in
+               let read_buf = Buffer.create 4096 in
+               let frag_buf = Buffer.create 4096 in
+               let in_frag = ref false in
+               let chunk = Bytes.create 65536 in
+               let rec drain_frames () =
+                 let data = Buffer.contents read_buf in
+                 match Ixprobe_core.Websocket.decode_one data with
+                 | Error err -> fail_all_pending t err
+                 | Ok `Need_more -> ()
+                 | Ok (`Frame (frame, rest)) ->
+                   Buffer.clear read_buf;
+                   Buffer.add_string read_buf rest;
+                   (match frame.opcode with
+                    | Ping -> send_frame t ~opcode:Pong frame.payload
+                    | Pong -> ()
+                    | Close -> fail_all_pending t "CDP WebSocket closed by browser."
+                    | Text | Binary ->
+                      if frame.fin && not !in_frag
+                      then handle_text_message t frame.payload
+                      else (
+                        Buffer.clear frag_buf;
+                        Buffer.add_string frag_buf frame.payload;
+                        in_frag := true;
+                        if frame.fin
+                        then (
+                          in_frag := false;
+                          handle_text_message t (Buffer.contents frag_buf);
+                          Buffer.clear frag_buf))
+                    | Continuation ->
+                      if !in_frag
+                      then (
+                        Buffer.add_string frag_buf frame.payload;
+                        if frame.fin
+                        then (
+                          in_frag := false;
+                          handle_text_message t (Buffer.contents frag_buf);
+                          Buffer.clear frag_buf)));
+                   if not t.closed then drain_frames ()
+               in
+               let rec read_loop () =
+                 if t.closed
+                 then return ()
+                 else (
+                   match%bind Reader.read reader chunk with
+                   | `Eof ->
+                     fail_all_pending t "CDP WebSocket connection closed.";
+                     return ()
+                   | `Ok n ->
+                     Buffer.add_subbytes read_buf chunk ~pos:0 ~len:n;
+                     drain_frames ();
+                     read_loop ())
+               in
+               don't_wait_for
+                 (Monitor.protect
+                    ~finally:(fun () ->
+                      fail_all_pending t "CDP WebSocket closed.";
+                      let%bind () = Writer.close writer in
+                      Reader.close reader)
+                    read_loop);
+               Deferred.Or_error.return t)))
+  ;;
+
+  let call ?session_id ?(timeout = Time_float.Span.of_sec 30.) t ~method_ ~params =
+    if t.closed
+    then Deferred.return (Error (`Protocol "CDP connection is closed."))
+    else (
+      t.next_id <- t.next_id + 1;
+      let id = t.next_id in
+      let iv = Ivar.create () in
+      Hashtbl.set t.pending ~key:id ~data:iv;
+      let fields =
+        List.filter_opt
+          [ Some ("id", `Int id)
+          ; Some ("method", `String method_)
+          ; Some ("params", params)
+          ; Option.map session_id ~f:(fun sid -> "sessionId", `String sid)
+          ]
+      in
+      send_frame t ~opcode:Text (Yojson.Safe.to_string (`Assoc fields));
+      match%map Clock.with_timeout timeout (Ivar.read iv) with
+      | `Timeout ->
+        Hashtbl.remove t.pending id;
+        Error (`Timeout (sprintf "CDP call %s timed out." method_))
+      | `Result (Ok json) -> Ok json
+      | `Result (Error msg) -> Error (`Target msg))
+  ;;
+
+  let close t =
+    if t.closed
+    then return ()
+    else (
+      send_frame t ~opcode:Close "";
+      fail_all_pending t "CDP client closed.";
+      Writer.close t.writer)
+  ;;
+
+  let is_closed t = t.closed
+  let events t = t.events
+end
+
+module Process_browser = struct
+  type t =
+    { process : Process.t
+    ; ws_url : string
+    ; headed : bool
+    }
+
+  let ws_url t = t.ws_url
+  let headed t = t.headed
+
+  let extract_ws_url line =
+    match String.substr_index line ~pattern:"DevTools listening on " with
+    | None -> None
+    | Some idx ->
+      let rest =
+        String.drop_prefix line (idx + String.length "DevTools listening on ")
+        |> String.strip
+      in
+      if String.is_prefix rest ~prefix:"ws://" then Some rest else None
+  ;;
+
+  let launch ~binary ~profile_dir ~headed ~viewport ?initial_url () =
+    let { Ixprobe_core.Viewport.width; height } = viewport in
+    Core_unix.mkdir_p ~perm:0o700 profile_dir;
+    let base_args =
+      [ "--remote-debugging-port=0"
+      ; "--user-data-dir=" ^ profile_dir
+      ; "--no-first-run"
+      ; "--no-default-browser-check"
+      ; "--disable-background-networking"
+      ; "--disable-sync"
+      ; "--metrics-recording-only"
+      ; "--disable-component-update"
+      ; "--password-store=basic"
+      ; sprintf "--window-size=%d,%d" width height
+      ]
+    in
+    let mode_args = if headed then [] else [ "--headless=new" ] in
+    let url_args =
+      match initial_url with
+      | Some u when not (String.is_empty u) -> [ u ]
+      | _ -> [ "about:blank" ]
+    in
+    match%bind
+      Process.create ~prog:binary ~args:(base_args @ mode_args @ url_args) ()
+    with
+    | Error _ as err -> Deferred.return err
+    | Ok process ->
+      let stderr = Process.stderr process in
+      let stdout = Process.stdout process in
+      don't_wait_for (Reader.drain stdout);
+      let ws_ivar = Ivar.create () in
+      let recent_stderr = Queue.create () in
+      let rec read_stderr () =
+        match%bind Reader.read_line stderr with
+        | `Eof ->
+          let msg = Queue.to_list recent_stderr |> String.concat ~sep:" | " in
+          Ivar.fill_if_empty
+            ws_ivar
+            (Error
+               (if String.is_empty msg
+                then "Browser exited before exposing a CDP WebSocket URL."
+                else "Browser exited before CDP ready: " ^ msg));
+          return ()
+        | `Ok line ->
+          if Queue.length recent_stderr >= 10
+          then ignore (Queue.dequeue recent_stderr);
+          Queue.enqueue recent_stderr (Ixprobe_core.Utf8.truncate_bytes line ~max_bytes:200);
+          (match extract_ws_url line with
+           | Some ws -> Ivar.fill_if_empty ws_ivar (Ok ws)
+           | None -> ());
+          read_stderr ()
+      in
+      don't_wait_for (read_stderr ());
+      (match%bind
+         Clock.with_timeout (Time_float.Span.of_sec 15.) (Ivar.read ws_ivar)
+       with
+       | `Timeout ->
+         Process.send_signal process Signal.term;
+         Deferred.Or_error.error_string
+           "Timed out waiting for browser to expose a CDP WebSocket URL."
+       | `Result (Error msg) -> Deferred.Or_error.error_string msg
+       | `Result (Ok ws_url) -> Deferred.Or_error.return { process; ws_url; headed })
+  ;;
+
+  let stop ?cdp t =
+    let%bind () =
+      match cdp with
+      | Some client when not (Client.is_closed client) ->
+        let%bind _ =
+          Client.call
+            ~timeout:(Time_float.Span.of_sec 3.)
+            client
+            ~method_:"Browser.close"
+            ~params:(`Assoc [])
+        in
+        Client.close client
+      | _ -> return ()
+    in
+    let exited = Process.wait t.process in
+    match%bind Clock.with_timeout (Time_float.Span.of_sec 3.) exited with
+    | `Result _ -> return ()
+    | `Timeout ->
+      Process.send_signal t.process Signal.term;
+      (match%bind Clock.with_timeout (Time_float.Span.of_sec 2.) exited with
+       | `Result _ -> return ()
+       | `Timeout ->
+         Process.send_signal t.process Signal.kill;
+         let%map _ = exited in
+         ())
+  ;;
+end

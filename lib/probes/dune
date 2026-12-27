@@ -1,0 +1,4 @@
+(library
+ (name ixprobe_probes)
+ (public_name ixprobe.probes)
+ (libraries core))

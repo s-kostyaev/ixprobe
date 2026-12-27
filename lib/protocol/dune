@@ -1,0 +1,6 @@
+(library
+ (name ixprobe_protocol)
+ (public_name ixprobe.protocol)
+ (libraries core yojson ixprobe.core)
+ (preprocess
+  (pps ppx_jane)))

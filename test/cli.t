@@ -1,0 +1,96 @@
+Offline end-to-end tests for ixprobe CLI, per-session daemon, RFC 6455 CDP
+WebSocket client, accessibility refs, compound action deltas, CSS inspection,
+deterministic checks, annotated screenshots, and handoff/resume.
+
+  $ ixprobe about
+  {"ok":true,"result":{"name":"ixprobe","version":"0.1.0"}}
+
+Missing session returns a typed contract error with a next command:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe status --session missing
+  {"ok":false,"error":{"domain":"contract","code":"SESSION_NOT_RUNNING","message":"Session \"missing\" is not running."},"next":"ixprobe open <url> --session missing"}
+  [1]
+
+Invalid session slugs and conflicting profile flags fail closed:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe open http://localhost:5173 --session Bad_Name
+  {"ok":false,"error":{"domain":"contract","code":"INVALID_SESSION","message":"Session name must start and end with [a-z0-9]."}}
+  [1]
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe open http://localhost:5173 --ephemeral --profile-dir /tmp/x
+  {"ok":false,"error":{"domain":"contract","code":"CONFLICTING_PROFILE_FLAGS","message":"Specify at most one of --ephemeral and --profile-dir."}}
+  [1]
+
+Start the offline mock CDP server:
+
+  $ ./mock_cdp.exe mock.port &
+  $ MOCK_PID=$!
+  $ trap 'IXPROBE_STATE_DIR="$PWD/state" ixprobe close --session demo >/dev/null 2>&1 || true; kill "$MOCK_PID" 2>/dev/null || true' EXIT
+  $ i=0; while [ ! -s mock.port ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  $ PORT=$(cat mock.port)
+
+Open a page via --cdp, capture a snapshot, click e2 and verify compound console
+and network error deltas:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe open http://localhost:5173/app --session demo --cdp "http://127.0.0.1:$PORT" | jq -c '{ok, action: .result.action, url: .result.url, mode: .result.mode}'
+  {"ok":true,"action":"open","url":"http://localhost:5173/app","mode":"attached"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe snapshot --session demo | jq -r '.result.snapshot'
+  URL: http://localhost:5173/app
+  Title: Mock Page
+  Errors: console=0 page=0 network_failed=0
+  
+  - heading "Demo Dashboard" [ref=e1] [level=1]
+  - button "Save" [ref=e2]
+  
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click e2 --session demo | jq -c '{ok, action: .result.action, target: .result.target, errs: .result.delta.new_console_errors, failed_reqs: .result.delta.new_failed_requests}'
+  {"ok":true,"action":"click","target":"e2","errs":1,"failed_reqs":1}
+
+Unknown refs return a contract error pointing back to snapshot:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click e99 --session demo | jq -c '{ok, domain: .error.domain, code: .error.code, next}'
+  {"ok":false,"domain":"contract","code":"UNKNOWN_REF","next":"ixprobe snapshot --session demo"}
+
+Inspect returns element geometry, computed styles, and matched CSS rules:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe inspect e2 --session demo | jq -c '{ok, tag: .result.element.tag, rule: .result.matched_rules[0].selector}'
+  {"ok":true,"tag":"button","rule":".btn-primary"}
+
+Check surfaces console errors and failed network requests deterministically:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe check --session demo | jq -c '{ok, passed: .result.passed, summary: .result.summary}'
+  {"ok":true,"passed":false,"summary":{"console_errors":1,"page_errors":0,"failed_requests":1,"horizontal_overflow":false,"broken_images":0,"occluded_interactives":0,"zero_size_interactives":0,"missing_labels":0}}
+
+Console and network support --since-last incremental inspection:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe console --level error --since-last --session demo | jq -c '{ok, returned: .result.returned, first: .result.entries[0].text}'
+  {"ok":true,"returned":1,"first":"Save handler threw TypeError"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe console --level error --since-last --session demo | jq -c '{ok, returned: .result.returned}'
+  {"ok":true,"returned":0}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe network --failed --since-last --session demo | jq -c '{ok, returned: .result.returned, status: .result.entries[0].status}'
+  {"ok":true,"returned":1,"status":500}
+
+Screenshot writes a PNG file with SHA-256 and supports --annotate:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe screenshot --session demo --annotate --out "$PWD/shot.png" | jq -c '{ok, bytes_ok: (.result.bytes > 0), sha_ok: (.result.sha256 | test("^[0-9a-f]{64}$")), annotated: .result.annotated, refs: .result.annotated_refs}'
+  {"ok":true,"bytes_ok":true,"sha_ok":true,"annotated":true,"refs":2}
+
+  $ test -s "$PWD/shot.png"
+
+Handoff and resume transition session state cleanly:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe handoff --session demo --url http://localhost:5173/login --reason "Sign in required" | jq -c '{ok, state: .result.state, url: .result.url, has_next: (.next | contains("ixprobe resume --session demo"))}'
+  {"ok":true,"state":"awaiting_user","url":"http://localhost:5173/login","has_next":true}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe resume --session demo | jq -c '{ok, state: .result.state, url: .result.url}'
+  {"ok":true,"state":"ready","url":"http://localhost:5173/login"}
+
+Close stops the session daemon cleanly:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe close --session demo
+  {"ok":true,"result":{"session":"demo","closed":true}}
+
+  $ kill "$MOCK_PID" 2>/dev/null || true
