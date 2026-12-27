@@ -182,13 +182,17 @@ Commands:
 - `ixprobe render <url> --rendered-dom PATH --metadata PATH [--raw-response PATH] [--session S] [--headed] [--public-only] [--block-media] [--max-requests N]` — atomic page renderer for pipelines such as `sandwalk` / `swq`: renders in an isolated ephemeral `BrowserContext` (or a temporary tab inside `--session S` when reusing persistent auth cookies), optionally enforces public-IP SSRF checks and blocks `Image`/`Font`/`Media` via CDP `Fetch.enable`, and writes rendered DOM HTML, raw response HTML, and structured metadata JSON.
 - `ixprobe status [--session S]`
 - `ixprobe close [--session S] [--shutdown]`
-- `ixprobe serve [--status | --stop | --foreground] [--idle-timeout SEC]` —
+- `ixprobe serve [--status | --stop | --foreground] [--idle-timeout SEC] [--render-idle-timeout SEC]` —
   starts a shared multi-session host daemon listening on
   `<state-dir>/sessions/host.sock`. Whenever `host.sock` is live, all CLI
   commands route to it automatically for any `--session <slug>` (keeping
   profiles, browsers, and refs isolated per session), so sandboxed agents
   (e.g. inside `srt` / macOS Seatbelt) never spawn a local daemon inside the
-  sandbox. `ixprobe close --session <slug>` closes that session's browser while
+  sandbox. For ephemeral headless `ixprobe render` calls, the host daemon
+  lazily keeps one warm headless Chrome (shut down automatically after
+  `--render-idle-timeout`, default `180` seconds, returning to 0 MiB Chrome RAM
+  when idle) and isolates each render in its own `Target.createBrowserContext`.
+  `ixprobe close --session <slug>` closes that session's browser while
   keeping `host.sock` alive; `ixprobe serve --stop` stops all browsers and the
   host daemon cleanly.
 

@@ -2462,6 +2462,7 @@ module Host_config = struct
     ; default_headed : bool
     ; default_viewport : Ixprobe_core.Viewport.t
     ; default_session_idle_sec : int
+    ; render_idle_sec : int
     }
 end
 
@@ -2490,6 +2491,93 @@ let run_host_daemon (hcfg : Host_config.t) =
     (try Core_unix.unlink sock_path with _ -> ());
     let sessions : (state * unit Throttle.Sequencer.t) String.Table.t =
       String.Table.create ()
+    in
+    let warm_render : (Ixprobe_cdp.Process_browser.t * Ixprobe_cdp.Client.t * string) option ref =
+      ref None
+    in
+    let warm_render_last_used = ref (Time_float.now ()) in
+    let warm_render_active = ref 0 in
+    let warm_render_seq = Throttle.Sequencer.create ~continue_on_error:true () in
+    let stop_warm_render_unlocked () =
+      match !warm_render with
+      | None -> return ()
+      | Some (proc, cdp, profile_dir) ->
+        warm_render := None;
+        let%map () = Ixprobe_cdp.Process_browser.stop ~cdp proc in
+        safe_remove_tree profile_dir
+    in
+    let acquire_warm_render () =
+      Throttle.enqueue warm_render_seq (fun () ->
+        match !warm_render with
+        | Some (_, cdp, _) when not (Ixprobe_cdp.Client.is_closed cdp) ->
+          Int.incr warm_render_active;
+          warm_render_last_used := Time_float.now ();
+          Deferred.return (Ok cdp)
+        | _ ->
+          let%bind () = stop_warm_render_unlocked () in
+          (match Ixprobe_cdp.Browser_binary.resolve ?explicit:hcfg.browser_bin () with
+           | Error msg ->
+             Deferred.return
+               (Error
+                  (Ixprobe_core.Error_domain.Environment, "BROWSER_NOT_FOUND", msg, None))
+           | Ok binary ->
+             let ts =
+               Time_ns.now ()
+               |> Time_ns.to_int63_ns_since_epoch
+               |> Int63.to_int64
+               |> Int64.to_string
+             in
+             let profile_dir =
+               Filename.concat
+                 (Paths.sessions_root ())
+                 (sprintf "warm-render-%d-%s" (Core_unix.getpid () |> Pid.to_int) ts)
+             in
+             let vp : Ixprobe_core.Viewport.t = { width = 1440; height = 900 } in
+             (match%bind
+                Ixprobe_cdp.Process_browser.launch
+                  ~binary
+                  ~profile_dir
+                  ~headed:false
+                  ~viewport:vp
+                  ()
+              with
+              | Error e ->
+                safe_remove_tree profile_dir;
+                let msg = Error.to_string_hum e in
+                let next =
+                  if String.is_substring msg ~substring:"sandbox_extension_issue_file_to_process"
+                     || String.is_substring msg ~substring:"Operation not permitted"
+                     || String.is_substring msg ~substring:"Permission denied"
+                  then
+                    Some
+                      "Chrome cannot launch inside a sandbox. Ask the user to start \
+                       the host daemon outside the sandbox with `ixprobe serve`, then retry."
+                  else None
+                in
+                Deferred.return
+                  (Error
+                     ( Ixprobe_core.Error_domain.Environment
+                     , "BROWSER_LAUNCH_FAILED"
+                     , msg
+                     , next ))
+              | Ok proc ->
+                let ws_url = Ixprobe_cdp.Process_browser.ws_url proc in
+                let events = Ixprobe_cdp.Events.create () in
+                (match%bind Ixprobe_cdp.Client.connect ~ws_url ~events with
+                 | Error e ->
+                   let%bind () = Ixprobe_cdp.Process_browser.stop proc in
+                   safe_remove_tree profile_dir;
+                   Deferred.return
+                     (Error
+                        ( Ixprobe_core.Error_domain.Environment
+                        , "CDP_CONNECT_FAILED"
+                        , Error.to_string_hum e
+                        , None ))
+                 | Ok cdp ->
+                   warm_render := Some (proc, cdp, profile_dir);
+                   Int.incr warm_render_active;
+                   warm_render_last_used := Time_float.now ();
+                   Deferred.return (Ok cdp)))))
     in
     let shutdown_ivar = Ivar.create () in
     let trigger_shutdown () = Ivar.fill_if_empty shutdown_ivar () in
@@ -2572,6 +2660,11 @@ let run_host_daemon (hcfg : Host_config.t) =
                  ; "url", `String (Option.value st.handoff_url ~default:(Ixprobe_cdp.Events.current_url st.events))
                  ])
            in
+           let warm_alive =
+             match !warm_render with
+             | Some (_, cdp, _) -> not (Ixprobe_cdp.Client.is_closed cdp)
+             | None -> false
+           in
            Deferred.return
              ( Ixprobe_core.Envelope.success
                  ~result:
@@ -2580,6 +2673,8 @@ let run_host_daemon (hcfg : Host_config.t) =
                      ; "socket", `String sock_path
                      ; "active_sessions", `Int (List.length entries)
                      ; "sessions", `List entries
+                     ; "warm_render_browser", `Bool warm_alive
+                     ; "render_idle_timeout_sec", `Int hcfg.render_idle_sec
                      ])
                  ()
              , false )
@@ -2614,21 +2709,54 @@ let run_host_daemon (hcfg : Host_config.t) =
                (Option.bind session_opts ~f:(fun o -> o.browser_bin))
                hcfg.browser_bin
            in
+           let use_warm_pool =
+             (not headed)
+             && Option.is_none cdp_endpoint
+             && Option.equal String.equal browser_bin hcfg.browser_bin
+           in
            let%map resp =
-             render_ephemeral_browser
-               ?cdp_endpoint
-               ?browser_bin
-               ~url
-               ~rendered_dom_path
-               ~raw_response_path
-               ~metadata_path
-               ~headed
-               ~public_only
-               ~block_media
-               ~max_requests
-               ~max_artifact_bytes
-               ~wait_ms
-               ()
+             if use_warm_pool
+             then (
+               match%bind acquire_warm_render () with
+               | Error (domain, code, message, next) ->
+                 Deferred.return
+                   (Ixprobe_core.Envelope.failure ?next ~domain ~code ~message ())
+               | Ok cdp ->
+                 Monitor.protect
+                   ~finally:(fun () ->
+                     Int.decr warm_render_active;
+                     warm_render_last_used := Time_float.now ();
+                     return ())
+                   (fun () ->
+                     render_on_cdp
+                       cdp
+                       ~ephemeral_context:true
+                       ~headed:false
+                       ~session_name:None
+                       ~url
+                       ~rendered_dom_path
+                       ~raw_response_path
+                       ~metadata_path
+                       ~public_only
+                       ~block_media
+                       ~max_requests
+                       ~max_artifact_bytes
+                       ~wait_ms))
+             else
+               render_ephemeral_browser
+                 ?cdp_endpoint
+                 ?browser_bin
+                 ~url
+                 ~rendered_dom_path
+                 ~raw_response_path
+                 ~metadata_path
+                 ~headed
+                 ~public_only
+                 ~block_media
+                 ~max_requests
+                 ~max_artifact_bytes
+                 ~wait_ms
+                 ()
            in
            resp, false
          | Ok (session_opt, req) ->
@@ -2719,15 +2847,33 @@ let run_host_daemon (hcfg : Host_config.t) =
             else None)
           else None)
       in
-      Deferred.List.iter idle_sessions ~how:`Sequential ~f:(fun (name, st, seq) ->
-        Throttle.enqueue seq (fun () ->
-          let%map () = stop_browser st in
-          (match st.config.profile_mode with
-           | Config.Ephemeral -> safe_remove_tree st.profile_dir
-           | Config.Persistent | Config.Explicit _ -> ());
-          Hashtbl.remove sessions name)));
+      let%bind () =
+        Deferred.List.iter idle_sessions ~how:`Sequential ~f:(fun (name, st, seq) ->
+          Throttle.enqueue seq (fun () ->
+            let%map () = stop_browser st in
+            (match st.config.profile_mode with
+             | Config.Ephemeral -> safe_remove_tree st.profile_dir
+             | Config.Persistent | Config.Explicit _ -> ());
+            Hashtbl.remove sessions name))
+      in
+      if hcfg.render_idle_sec > 0
+         && !warm_render_active = 0
+         && Option.is_some !warm_render
+      then (
+        let limit = Time_float.Span.of_int_sec hcfg.render_idle_sec in
+        if Time_float.Span.( >= ) (Time_float.diff now !warm_render_last_used) limit
+        then
+          Throttle.enqueue warm_render_seq (fun () ->
+            if !warm_render_active = 0
+            then stop_warm_render_unlocked ()
+            else return ())
+        else return ())
+      else return ());
     let%bind () = Ivar.read shutdown_ivar in
     let%bind () = Tcp.Server.close server in
+    let%bind () =
+      Throttle.enqueue warm_render_seq (fun () -> stop_warm_render_unlocked ())
+    in
     let%bind () =
       Deferred.List.iter (Hashtbl.data sessions) ~how:`Sequential ~f:(fun (st, seq) ->
         Throttle.enqueue seq (fun () ->
