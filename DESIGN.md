@@ -181,6 +181,12 @@ Commands:
 - `ixprobe screenshot [--session S] [--out PATH] [--full-page] [--selector <ref|css>] [--annotate]`
 - `ixprobe status [--session S]`
 - `ixprobe close [--session S]`
+- `ixprobe serve [--session S] [--idle-timeout SEC] [--foreground]` — starts a
+  persistent host-side session daemon (`stay_alive = true`, `idle_timeout = 0`
+  by default) so sandboxed agents (e.g. inside `srt` / macOS Seatbelt) can drive
+  `ixprobe` over the Unix socket without launching Chrome inside the sandbox.
+  `ixprobe close` closes the browser and cleans up ephemeral profiles while
+  keeping the host socket listening for subsequent runs.
 
 ### Compound action deltas
 

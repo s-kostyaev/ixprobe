@@ -49,6 +49,25 @@ let daemon_alive ~slug =
   | Error _ -> false
 ;;
 
+let read_log_hint log_file =
+  match
+    Or_error.try_with (fun () ->
+      In_channel.read_lines log_file
+      |> List.map ~f:String.strip
+      |> List.filter ~f:(Fn.non String.is_empty))
+  with
+  | Ok (first :: _ as lines) ->
+    let interesting =
+      List.find lines ~f:(fun l ->
+        String.is_substring l ~substring:"Unix_error"
+        || String.is_substring l ~substring:"Operation not permitted"
+        || String.is_substring l ~substring:"Permission denied")
+      |> Option.value ~default:first
+    in
+    Some (Ixprobe_core.Utf8.truncate_bytes interesting ~max_bytes:200)
+  | _ -> None
+;;
+
 let ensure_daemon
       ~slug
       ~ephemeral
@@ -58,72 +77,107 @@ let ensure_daemon
       ~headed
       ~viewport
       ~idle_timeout
+      ?(stay_alive = false)
+      ()
   =
   if%bind daemon_alive ~slug
   then Deferred.return (Ok ())
   else (
+    let slug_s = Ixprobe_core.Slug.to_string slug in
     let sdir = Ixprobe_daemon.Paths.session_dir ~slug in
-    Core_unix.mkdir_p ~perm:0o700 sdir;
-    let log_file = Ixprobe_daemon.Paths.log_path ~slug in
-    let exe = Sys.executable_name in
-    let daemon_args =
-      List.concat
-        [ [ "daemon-serve"
-          ; "--session"
-          ; Ixprobe_core.Slug.to_string slug
-          ; "--viewport"
-          ; sprintf "%dx%d" viewport.Ixprobe_core.Viewport.width viewport.height
-          ; "--idle-timeout"
-          ; Int.to_string idle_timeout
-          ]
-        ; (if ephemeral then [ "--ephemeral" ] else [])
-        ; (if headed then [ "--headed" ] else [])
-        ; Option.value_map profile_dir ~default:[] ~f:(fun p ->
-            [ "--profile-dir"; resolve_absolute_path p ])
-        ; Option.value_map cdp ~default:[] ~f:(fun u -> [ "--cdp"; u ])
-        ; Option.value_map browser_bin ~default:[] ~f:(fun b ->
-            [ "--browser-bin"; b ])
-        ]
-    in
-    let%bind spawned =
-      Process.create
-        ~env:(`Extend [ "IXPROBE_DAEMON_LOG", log_file ])
-        ~prog:"/bin/sh"
-        ~args:
-          ([ "-c"
-           ; "nohup \"$@\" </dev/null >>\"$IXPROBE_DAEMON_LOG\" 2>&1 &"
-           ; "_"
-           ; exe
-           ]
-           @ daemon_args)
-        ()
-    in
-    match spawned with
+    match Or_error.try_with (fun () -> Core_unix.mkdir_p ~perm:0o700 sdir) with
     | Error err ->
+      let next =
+        sprintf
+          "Set IXPROBE_STATE_DIR=<writable-dir> or start a host daemon outside \
+           the sandbox: ixprobe serve --session %s"
+          slug_s
+      in
       Deferred.return
         (Error
            ( Ixprobe_core.Error_domain.Environment
-           , "DAEMON_START_FAILED"
-           , Error.to_string_hum err ))
-    | Ok proc ->
-      let%bind _ = Process.wait proc in
-      let rec wait_ready attempts =
-        if attempts <= 0
-        then
-          Deferred.return
-            (Error
-               ( Ixprobe_core.Error_domain.Environment
-               , "DAEMON_START_TIMEOUT"
-               , sprintf
-                   "Session daemon did not become ready. Inspect %s."
-                   log_file ))
-        else if%bind daemon_alive ~slug
-        then Deferred.return (Ok ())
-        else (
-          let%bind () = Clock.after (Time_float.Span.of_ms 100.) in
-          wait_ready (attempts - 1))
+           , "STATE_DIR_UNWRITABLE"
+           , sprintf
+               "Cannot create session directory %s: %s"
+               sdir
+               (Error.to_string_hum err)
+           , Some next ))
+    | Ok () ->
+      let log_file = Ixprobe_daemon.Paths.log_path ~slug in
+      let exe = Sys.executable_name in
+      let daemon_args =
+        List.concat
+          [ [ "daemon-serve"
+            ; "--session"
+            ; slug_s
+            ; "--viewport"
+            ; sprintf "%dx%d" viewport.Ixprobe_core.Viewport.width viewport.height
+            ; "--idle-timeout"
+            ; Int.to_string idle_timeout
+            ]
+          ; (if ephemeral then [ "--ephemeral" ] else [])
+          ; (if headed then [ "--headed" ] else [])
+          ; (if stay_alive then [ "--stay-alive" ] else [])
+          ; Option.value_map profile_dir ~default:[] ~f:(fun p ->
+              [ "--profile-dir"; resolve_absolute_path p ])
+          ; Option.value_map cdp ~default:[] ~f:(fun u -> [ "--cdp"; u ])
+          ; Option.value_map browser_bin ~default:[] ~f:(fun b ->
+              [ "--browser-bin"; b ])
+          ]
       in
-      wait_ready 100)
+      let%bind spawned =
+        Process.create
+          ~env:(`Extend [ "IXPROBE_DAEMON_LOG", log_file ])
+          ~prog:"/bin/sh"
+          ~args:
+            ([ "-c"
+             ; "nohup \"$@\" </dev/null >>\"$IXPROBE_DAEMON_LOG\" 2>&1 &"
+             ; "_"
+             ; exe
+             ]
+             @ daemon_args)
+          ()
+      in
+      (match spawned with
+       | Error err ->
+         Deferred.return
+           (Error
+              ( Ixprobe_core.Error_domain.Environment
+              , "DAEMON_START_FAILED"
+              , Error.to_string_hum err
+              , None ))
+       | Ok proc ->
+         let%bind _ = Process.wait proc in
+         let rec wait_ready attempts =
+           if attempts <= 0
+           then (
+             let detail =
+               match read_log_hint log_file with
+               | Some hint -> sprintf " (%s)" hint
+               | None -> ""
+             in
+             let next =
+               sprintf
+                 "If running inside a sandbox (e.g. srt), start the host daemon \
+                  outside the sandbox: ixprobe serve --session %s"
+                 slug_s
+             in
+             Deferred.return
+               (Error
+                  ( Ixprobe_core.Error_domain.Environment
+                  , "DAEMON_START_TIMEOUT"
+                  , sprintf
+                      "Session daemon did not become ready%s. Inspect %s."
+                      detail
+                      log_file
+                  , Some next )))
+           else if%bind daemon_alive ~slug
+           then Deferred.return (Ok ())
+           else (
+             let%bind () = Clock.after (Time_float.Span.of_ms 100.) in
+             wait_ready (attempts - 1))
+         in
+         wait_ready 100))
 ;;
 
 let send_or_fail ~slug req =
@@ -260,8 +314,9 @@ let open_command =
                 ~headed
                 ~viewport:startup_vp
                 ~idle_timeout
+                ()
             with
-            | Error (domain, code, message) -> fail ~domain ~code ~message ()
+            | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
             | Ok () ->
               send_or_fail
                 ~slug
@@ -306,8 +361,9 @@ let handoff_command =
            ~headed:true
            ~viewport:Ixprobe_core.Viewport.default
            ~idle_timeout
+           ()
        with
-       | Error (domain, code, message) -> fail ~domain ~code ~message ()
+       | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
        | Ok () ->
          send_or_fail ~slug (Ixprobe_protocol.Request.Handoff { url; reason })))
 ;;
@@ -564,6 +620,11 @@ let daemon_command =
      and cdp = flag "--cdp" (optional string) ~doc:"External CDP endpoint"
      and browser_bin = flag "--browser-bin" (optional string) ~doc:"Browser binary"
      and headed = flag "--headed" no_arg ~doc:"Start headed"
+     and stay_alive =
+       flag
+         "--stay-alive"
+         no_arg
+         ~doc:"Keep socket alive after `ixprobe close` (for host-side daemons)"
      and viewport_raw =
        flag "--viewport" (optional_with_default "1280x800" string) ~doc:"Viewport"
      and idle_timeout =
@@ -592,7 +653,96 @@ let daemon_command =
          ; initial_headed = headed
          ; viewport
          ; idle_timeout_sec = idle_timeout
+         ; stay_alive
          }))
+;;
+
+let serve_command =
+  Command.async
+    ~summary:
+      "Start a persistent host-side session daemon (for sandboxed clients like srt)."
+    (let%map_open.Command session = session_flag
+     and ephemeral = flag "--ephemeral" no_arg ~doc:"Use a clean throwaway profile"
+     and profile_dir = flag "--profile-dir" (optional string) ~doc:"Explicit Chrome profile"
+     and cdp = flag "--cdp" (optional string) ~doc:"Attach to existing Chrome CDP endpoint"
+     and browser_bin = flag "--browser-bin" (optional string) ~doc:"Explicit browser binary"
+     and headed = flag "--headed" no_arg ~doc:"Start browser headed by default"
+     and viewport_raw =
+       flag "--viewport" (optional_with_default "1280x800" string) ~doc:"Default viewport"
+     and idle_timeout =
+       flag
+         "--idle-timeout"
+         (optional_with_default 0 int)
+         ~doc:"SEC Idle shutdown timeout in seconds (default 0 = never)"
+     and foreground =
+       flag
+         "--foreground"
+         no_arg
+         ~doc:"Run daemon in the foreground instead of detaching"
+     in
+     fun () ->
+       with_slug session (fun slug ->
+       if ephemeral && Option.is_some profile_dir
+       then
+         fail
+           ~domain:Ixprobe_core.Error_domain.Contract
+           ~code:"CONFLICTING_PROFILE_FLAGS"
+           ~message:"Specify at most one of --ephemeral and --profile-dir."
+           ()
+       else (
+         match Ixprobe_core.Viewport.parse viewport_raw with
+         | Error msg ->
+           fail
+             ~domain:Ixprobe_core.Error_domain.Contract
+             ~code:"INVALID_VIEWPORT"
+             ~message:msg
+             ()
+         | Ok viewport ->
+           if foreground
+           then (
+             let profile_mode =
+               if ephemeral
+               then Ixprobe_daemon.Config.Ephemeral
+               else (
+                 match profile_dir with
+                 | Some p -> Ixprobe_daemon.Config.Explicit (resolve_absolute_path p)
+                 | None -> Ixprobe_daemon.Config.Persistent)
+             in
+             Ixprobe_daemon.run_daemon
+               { slug
+               ; profile_mode
+               ; cdp_endpoint = cdp
+               ; browser_bin
+               ; initial_headed = headed
+               ; viewport
+               ; idle_timeout_sec = idle_timeout
+               ; stay_alive = true
+               })
+           else (
+             match%bind
+               ensure_daemon
+                 ~slug
+                 ~ephemeral
+                 ~profile_dir
+                 ~cdp
+                 ~browser_bin
+                 ~headed
+                 ~viewport
+                 ~idle_timeout
+                 ~stay_alive:true
+                 ()
+             with
+             | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
+             | Ok () ->
+               print_envelope_and_exit
+                 (Ixprobe_core.Envelope.success
+                    ~result:
+                      (`Assoc
+                        [ "session", `String (Ixprobe_core.Slug.to_string slug)
+                        ; "socket", `String (Ixprobe_daemon.Paths.socket_path ~slug)
+                        ; "stay_alive", `Bool true
+                        ])
+                    ())))) )
 ;;
 
 let command =
@@ -617,6 +767,7 @@ let command =
     ; "screenshot", screenshot_command
     ; "status", status_command
     ; "close", close_command
+    ; "serve", serve_command
     ; "daemon-serve", daemon_command
     ]
 ;;
