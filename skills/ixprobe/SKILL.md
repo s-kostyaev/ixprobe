@@ -107,6 +107,15 @@ When you hit a login screen, SSO redirect, MFA prompt, passkey, or human check:
   `snapshot --interactive-only` repeats card links or hides Shadow DOM data,
   use `ixprobe eval '<js>' --session <name>` to extract concise structured JSON
   directly from the page.
+- **Sandboxed shells (e.g. `srt` / macOS Seatbelt):** Chrome cannot launch
+  directly inside a Seatbelt sandbox. If `ixprobe` returns
+  `STATE_DIR_UNWRITABLE` or `DAEMON_START_TIMEOUT`, check whether a default
+  host daemon is already listening (`ixprobe status`) or ask the user to start
+  one outside the sandbox with `ixprobe serve --session <name>`. Once running
+  on the host, `open`, `handoff`, `resume`, `snapshot`, `check`, `screenshot`,
+  and `close` all work transparently over the allowed Unix socket (and `close`
+  keeps the host socket alive for future runs; use `ixprobe close --shutdown`
+  on the host to stop a `serve` daemon completely).
 
 ## Error handling
 

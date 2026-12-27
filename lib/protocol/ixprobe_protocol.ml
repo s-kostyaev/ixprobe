@@ -56,7 +56,7 @@ module Request = struct
         ; selector : string option
         ; annotate : bool
         }
-    | Close
+    | Close of { shutdown : bool }
 
   let opt_string name = Option.map ~f:(fun v -> name, `String v)
 
@@ -117,7 +117,8 @@ module Request = struct
             ; opt_string "selector" selector
             ; Some ("annotate", `Bool annotate)
             ] )
-      | Close -> "close", []
+      | Close { shutdown } ->
+        "close", if shutdown then [ "shutdown", `Bool true ] else []
     in
     `Assoc (("protocol", `String protocol_version) :: ("cmd", `String cmd) :: extra)
   ;;
@@ -253,7 +254,9 @@ module Request = struct
          let%bind selector = opt_string_field fields "selector" in
          let%bind annotate = bool_field ~default:false fields "annotate" in
          Ok (Screenshot { out_path; full_page; selector; annotate })
-       | "close" -> Ok Close
+       | "close" ->
+         let%bind shutdown = bool_field ~default:false fields "shutdown" in
+         Ok (Close { shutdown })
        | other -> Error (sprintf "Unknown command %S." other))
     | _ -> Error "Request must be a JSON object."
   ;;
