@@ -149,4 +149,33 @@ ephem_text=$("$BIN" eval 'document.getElementById("status").textContent' --sessi
 [ "$ephem_text" = "ANONYMOUS" ] || { echo "Expected ANONYMOUS, got $ephem_text" >&2; exit 1; }
 echo "   ephemeral profile is clean!"
 
+echo "6. Verify un-instrumented handoff, awaiting_user guard, headless-by-default resume, and open mode switch..."
+handoff_json=$("$BIN" handoff --session live-auth --url "$BASE/auth" --reason "Smoke test")
+printf '%s\n' "$handoff_json" | jq -e '
+  .ok == true
+  and .result.mode == "handoff"
+  and .result.cdp_attached == false
+  and .result.state == "awaiting_user"
+  and .result.url == "'"$BASE"'/auth"
+' >/dev/null
+guard_json=$("$BIN" snapshot --session live-auth || true)
+printf '%s\n' "$guard_json" | jq -e '
+  .ok == false
+  and .error.domain == "contract"
+  and .error.code == "SESSION_AWAITING_USER"
+  and (.next | contains("ixprobe resume --session live-auth"))
+' >/dev/null
+resume_json=$("$BIN" resume --session live-auth)
+printf '%s\n' "$resume_json" | jq -e '
+  .ok == true
+  and .result.mode == "headless"
+  and .result.state == "ready"
+  and .result.url == "'"$BASE"'/auth"
+' >/dev/null
+headed_json=$("$BIN" open "$BASE/auth" --session live-auth --headed)
+printf '%s\n' "$headed_json" | jq -e '.ok == true and .result.mode == "headed"' >/dev/null
+back_headless_json=$("$BIN" open "$BASE/auth" --session live-auth --headless)
+printf '%s\n' "$back_headless_json" | jq -e '.ok == true and .result.mode == "headless"' >/dev/null
+echo "   handoff/guard/headless-resume/mode-switch all passed!"
+
 echo "ALL LIVE CHROME SMOKE TESTS PASSED!"

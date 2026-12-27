@@ -21,6 +21,14 @@ Invalid session slugs and conflicting profile flags fail closed:
   {"ok":false,"error":{"domain":"contract","code":"CONFLICTING_PROFILE_FLAGS","message":"Specify at most one of --ephemeral and --profile-dir."}}
   [1]
 
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe open http://localhost:5173 --headed --headless
+  {"ok":false,"error":{"domain":"contract","code":"CONFLICTING_MODE_FLAGS","message":"Specify at most one of --headed and --headless."}}
+  [1]
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe resume --headed --headless
+  {"ok":false,"error":{"domain":"contract","code":"CONFLICTING_MODE_FLAGS","message":"Specify at most one of --headed and --headless."}}
+  [1]
+
 Start the offline mock CDP server:
 
   $ ./mock_cdp.exe mock.port &

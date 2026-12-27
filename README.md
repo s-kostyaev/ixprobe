@@ -44,8 +44,8 @@ When a page requires user login:
 
 ```console
 ixprobe handoff --reason "Sign in to staging app"
-# User logs in inside the opened Chrome window
-ixprobe resume --headless
+# User logs in inside the opened un-instrumented Chrome window
+ixprobe resume
 ```
 
 ## Build and test

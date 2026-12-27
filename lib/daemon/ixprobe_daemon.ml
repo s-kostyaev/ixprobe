@@ -1,3 +1,5 @@
+let posix_setsid = Unix.setsid
+
 open! Core
 open! Async
 
@@ -62,6 +64,7 @@ end
 
 type browser_handle =
   | Managed of Ixprobe_cdp.Process_browser.t
+  | Handoff of Ixprobe_cdp.Plain_browser.t
   | Attached of string
 
 type state =
@@ -74,6 +77,7 @@ type state =
   ; mutable viewport : Ixprobe_core.Viewport.t
   ; mutable awaiting_user : bool
   ; mutable handoff_reason : string option
+  ; mutable handoff_url : string option
   ; mutable last_activity : Time_float.t
   ; mutable shutdown_requested : bool
   ; refs : (string, int) Hashtbl.t
@@ -330,9 +334,20 @@ let stop_browser st =
   | Some (Managed proc) ->
     st.browser <- None;
     Ixprobe_cdp.Process_browser.stop ?cdp proc
+  | Some (Handoff proc) ->
+    st.browser <- None;
+    Ixprobe_cdp.Plain_browser.stop proc
 ;;
 
 let ensure_browser ?initial_url ?headed_override st =
+  match st.browser with
+  | Some (Handoff _) ->
+    Deferred.return
+      (Error
+         ( Ixprobe_core.Error_domain.Contract
+         , "SESSION_AWAITING_USER"
+         , "Session is handed off to the user for interactive sign-in; run `ixprobe resume` first." ))
+  | _ ->
   match st.cdp with
   | Some c when not (Ixprobe_cdp.Client.is_closed c) -> Deferred.return (Ok ())
   | _ ->
@@ -620,6 +635,7 @@ let dispatch_key st ~key =
 let mode_string st =
   match st.browser with
   | Some (Attached _) -> "attached"
+  | Some (Handoff _) -> "handoff"
   | Some (Managed _) -> if st.headed then "headed" else "headless"
   | None -> "stopped"
 ;;
@@ -651,6 +667,13 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
   st.last_activity <- Time_float.now ();
   let slug_s = Ixprobe_core.Slug.to_string st.config.slug in
   let err ?next domain code message =
+    let next =
+      match next, code with
+      | Some _, _ -> next
+      | None, "SESSION_AWAITING_USER" ->
+        Some (sprintf "ixprobe resume --session %s" slug_s)
+      | _ -> None
+    in
     Deferred.return (Ixprobe_core.Envelope.failure ?next ~domain ~code ~message ())
   in
   match req with
@@ -661,29 +684,42 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
          ())
   | Status ->
     let%map url, title =
-      match st.cdp with
-      | Some c when not (Ixprobe_cdp.Client.is_closed c) -> current_url_and_title st
+      match st.browser, st.cdp with
+      | Some (Handoff _), _ ->
+        let u =
+          Option.value st.handoff_url ~default:(Ixprobe_cdp.Events.current_url st.events)
+        in
+        Deferred.return (u, "")
+      | _, Some c when not (Ixprobe_cdp.Client.is_closed c) -> current_url_and_title st
       | _ -> Deferred.return (Ixprobe_cdp.Events.current_url st.events, "")
     in
+    let handoff_window_open =
+      match st.browser with
+      | Some (Handoff proc) -> Some (not (Ixprobe_cdp.Plain_browser.is_exited proc))
+      | _ -> None
+    in
     let c_errs, p_errs, net_errs = Ixprobe_cdp.Events.all_errors st.events in
-    Ixprobe_core.Envelope.success
-      ~result:
-        (`Assoc
-          [ "session", `String slug_s
-          ; "mode", `String (mode_string st)
-          ; "profile_mode", `String (profile_mode_string st)
-          ; "profile_dir", `String st.profile_dir
-          ; "state", `String (if st.awaiting_user then "awaiting_user" else "ready")
-          ; "url", `String url
-          ; "title", `String title
-          ; "viewport", Ixprobe_core.Viewport.to_yojson st.viewport
-          ; "cached_refs", `Int (Hashtbl.length st.refs)
-          ; "console_errors", `Int (List.length c_errs)
-          ; "page_errors", `Int (List.length p_errs)
-          ; "failed_requests", `Int (List.length net_errs)
-          ])
-      ()
-  | Open { url; viewport } ->
+    let base_fields =
+      [ "session", `String slug_s
+      ; "mode", `String (mode_string st)
+      ; "profile_mode", `String (profile_mode_string st)
+      ; "profile_dir", `String st.profile_dir
+      ; "state", `String (if st.awaiting_user then "awaiting_user" else "ready")
+      ; "url", `String url
+      ; "title", `String title
+      ; "viewport", Ixprobe_core.Viewport.to_yojson st.viewport
+      ; "cached_refs", `Int (Hashtbl.length st.refs)
+      ; "console_errors", `Int (List.length c_errs)
+      ; "page_errors", `Int (List.length p_errs)
+      ; "failed_requests", `Int (List.length net_errs)
+      ]
+      @
+      match handoff_window_open with
+      | Some b -> [ "handoff_window_open", `Bool b ]
+      | None -> []
+    in
+    Ixprobe_core.Envelope.success ~result:(`Assoc base_fields) ()
+  | Open { url; viewport; headed } ->
     if not
          (String.is_prefix url ~prefix:"http://"
           || String.is_prefix url ~prefix:"https://"
@@ -695,6 +731,19 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
         "URL must use http:// or https://."
     else (
       Option.iter viewport ~f:(fun vp -> st.viewport <- vp);
+      let%bind () =
+        match headed with
+        | None -> return ()
+        | Some want_headed ->
+          (match st.browser with
+           | Some (Managed _) when Bool.(st.headed <> want_headed) ->
+             let%map () = stop_browser st in
+             st.headed <- want_headed
+           | None ->
+             st.headed <- want_headed;
+             return ()
+           | _ -> return ())
+      in
       match%bind ensure_browser st with
       | Error (d, c, m) -> err d c m
       | Ok () ->
@@ -768,117 +817,196 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
          | Some c when not (Ixprobe_cdp.Client.is_closed c) ->
            let%map u, _ = current_url_and_title st in
            u
-         | _ -> Deferred.return (Ixprobe_cdp.Events.current_url st.events))
+         | _ ->
+           Deferred.return
+             (Option.value
+                st.handoff_url
+                ~default:(Ixprobe_cdp.Events.current_url st.events)))
     in
-    let%bind launch_res =
+    let is_attached =
+      Option.is_some st.config.cdp_endpoint
+      ||
       match st.browser with
-      | Some (Attached _) ->
-        (match url with
-         | Some u ->
-           let%bind _ =
-             page_call st ~method_:"Page.navigate" ~params:(`Assoc [ "url", `String u ])
-           in
-           let%map _ = page_call st ~method_:"Page.bringToFront" ~params:(`Assoc []) in
-           Ok ()
-         | None ->
-           let%map _ = page_call st ~method_:"Page.bringToFront" ~params:(`Assoc []) in
-           Ok ())
-      | Some (Managed _) when st.headed ->
+      | Some (Attached _) -> true
+      | _ -> false
+    in
+    if is_attached
+    then (
+      match%bind ensure_browser st with
+      | Error (d, c, m) -> err d c m
+      | Ok () ->
         let%bind () =
           match url with
-          | Some u ->
-            let%map _ =
+          | Some u when not (String.is_empty u) ->
+            let%bind _ =
               page_call st ~method_:"Page.navigate" ~params:(`Assoc [ "url", `String u ])
             in
-            ()
-          | None -> return ()
+            settle_page st
+          | _ -> return ()
         in
-        let%map _ = page_call st ~method_:"Page.bringToFront" ~params:(`Assoc []) in
-        Ok ()
-      | _ ->
-        let%bind () = stop_browser st in
-        let%bind res = ensure_browser ~initial_url:target_url ~headed_override:true st in
-        (match res with
-         | Error _ as e -> Deferred.return e
-         | Ok () ->
-           let%map _ = page_call st ~method_:"Page.bringToFront" ~params:(`Assoc []) in
-           Ok ())
-    in
-    (match launch_res with
-     | Error (d, c, m) -> err d c m
-     | Ok () ->
-       st.awaiting_user <- true;
-       st.handoff_reason <- reason;
-       let%map live_url, title = current_url_and_title st in
-       let next =
-         sprintf
-           "Ask the user to complete sign-in in the opened browser window, then \
-            run: ixprobe resume --session %s --headless"
-           slug_s
-       in
-       Ixprobe_core.Envelope.success
-         ~next
-         ~result:
-           (`Assoc
-             [ "session", `String slug_s
-             ; "mode", `String (mode_string st)
-             ; "state", `String "awaiting_user"
-             ; "url", `String live_url
-             ; "title", `String title
-             ; "profile_dir", `String st.profile_dir
-             ; "reason", Option.value_map reason ~default:`Null ~f:(fun r -> `String r)
-             ])
-         ())
+        let%bind _ = page_call st ~method_:"Page.bringToFront" ~params:(`Assoc []) in
+        st.awaiting_user <- true;
+        st.handoff_reason <- reason;
+        st.handoff_url <- Some target_url;
+        let%map live_url, title = current_url_and_title st in
+        let next =
+          sprintf
+            "Ask the user to complete sign-in in the browser window, then \
+             run: ixprobe resume --session %s"
+            slug_s
+        in
+        Ixprobe_core.Envelope.success
+          ~next
+          ~result:
+            (`Assoc
+              [ "session", `String slug_s
+              ; "mode", `String (mode_string st)
+              ; "cdp_attached", `Bool true
+              ; "state", `String "awaiting_user"
+              ; "url", `String live_url
+              ; "title", `String title
+              ; "profile_dir", `String st.profile_dir
+              ; "reason", Option.value_map reason ~default:`Null ~f:(fun r -> `String r)
+              ])
+          ())
+    else (
+      (* Managed browser: launch a plain, un-instrumented Chrome window WITHOUT
+         --remote-debugging-port so OAuth/SSO providers (e.g. Google Sign-In)
+         accept the browser and no CDP client is attached while the user enters
+         credentials. *)
+      let%bind () = stop_browser st in
+      match Ixprobe_cdp.Browser_binary.resolve ?explicit:st.config.browser_bin () with
+      | Error msg -> err Ixprobe_core.Error_domain.Environment "BROWSER_NOT_FOUND" msg
+      | Ok binary ->
+        (match%bind
+           Ixprobe_cdp.Plain_browser.launch
+             ~binary
+             ~profile_dir:st.profile_dir
+             ~viewport:st.viewport
+             ~initial_url:target_url
+             ()
+         with
+         | Error e ->
+           err
+             Ixprobe_core.Error_domain.Environment
+             "BROWSER_LAUNCH_FAILED"
+             (Error.to_string_hum e)
+         | Ok proc ->
+           st.browser <- Some (Handoff proc);
+           st.headed <- true;
+           st.awaiting_user <- true;
+           st.handoff_reason <- reason;
+           st.handoff_url <- Some target_url;
+           let next =
+             sprintf
+               "Ask the user to complete sign-in in the opened browser window, then \
+                run: ixprobe resume --session %s"
+               slug_s
+           in
+           Deferred.return
+             (Ixprobe_core.Envelope.success
+                ~next
+                ~result:
+                  (`Assoc
+                    [ "session", `String slug_s
+                    ; "mode", `String (mode_string st)
+                    ; "cdp_attached", `Bool false
+                    ; "state", `String "awaiting_user"
+                    ; "url", `String target_url
+                    ; "title", `String ""
+                    ; "profile_dir", `String st.profile_dir
+                    ; "reason", Option.value_map reason ~default:`Null ~f:(fun r -> `String r)
+                    ])
+                ())))
   | Resume { headless } ->
-    (match%bind ensure_browser st with
-     | Error (d, c, m) -> err d c m
-     | Ok () ->
-       let%bind post_login_url, _ = current_url_and_title st in
-       let switch_to_headless =
-         headless
-         && st.headed
-         &&
-         match st.browser with
-         | Some (Managed _) -> true
-         | _ -> false
-       in
-       let%bind switch_res =
-         if not switch_to_headless
-         then Deferred.return (Ok ())
-         else (
-           let%bind () = stop_browser st in
-           match%bind ensure_browser ~headed_override:false st with
-           | Error _ as e -> Deferred.return e
-           | Ok () ->
-             if String.is_prefix post_login_url ~prefix:"http://"
-                || String.is_prefix post_login_url ~prefix:"https://"
-             then (
-               let%bind _ =
-                 page_call
-                   st
-                   ~method_:"Page.navigate"
-                   ~params:(`Assoc [ "url", `String post_login_url ])
-               in
-               let%map () = settle_page st in
-               Ok ())
-             else Deferred.return (Ok ()))
-       in
-       (match switch_res with
-        | Error (d, c, m) -> err d c m
-        | Ok () ->
-          st.awaiting_user <- false;
-          st.handoff_reason <- None;
-          let%map url, title = current_url_and_title st in
-          Ixprobe_core.Envelope.success
-            ~result:
-              (`Assoc
-                [ "session", `String slug_s
-                ; "mode", `String (mode_string st)
-                ; "state", `String "ready"
-                ; "url", `String url
-                ; "title", `String title
-                ])
-            ()))
+    let resume_from_plain =
+      match st.browser with
+      | Some (Handoff _) -> true
+      | _ -> false
+    in
+    if resume_from_plain
+    then (
+      let resume_url = st.handoff_url in
+      let%bind () = stop_browser st in
+      st.awaiting_user <- false;
+      st.handoff_reason <- None;
+      st.handoff_url <- None;
+      match%bind ensure_browser ~headed_override:(not headless) st with
+      | Error (d, c, m) -> err d c m
+      | Ok () ->
+        let%bind () =
+          match resume_url with
+          | Some u
+            when String.is_prefix u ~prefix:"http://"
+                 || String.is_prefix u ~prefix:"https://" ->
+            let%bind _ =
+              page_call st ~method_:"Page.navigate" ~params:(`Assoc [ "url", `String u ])
+            in
+            settle_page st
+          | _ -> return ()
+        in
+        let%map url, title = current_url_and_title st in
+        Ixprobe_core.Envelope.success
+          ~result:
+            (`Assoc
+              [ "session", `String slug_s
+              ; "mode", `String (mode_string st)
+              ; "state", `String "ready"
+              ; "url", `String url
+              ; "title", `String title
+              ])
+          ())
+    else (
+      match%bind ensure_browser st with
+      | Error (d, c, m) -> err d c m
+      | Ok () ->
+        let%bind post_login_url, _ = current_url_and_title st in
+        let switch_to_headless =
+          headless
+          && st.headed
+          &&
+          match st.browser with
+          | Some (Managed _) -> true
+          | _ -> false
+        in
+        let%bind switch_res =
+          if not switch_to_headless
+          then Deferred.return (Ok ())
+          else (
+            let%bind () = stop_browser st in
+            match%bind ensure_browser ~headed_override:false st with
+            | Error _ as e -> Deferred.return e
+            | Ok () ->
+              if String.is_prefix post_login_url ~prefix:"http://"
+                 || String.is_prefix post_login_url ~prefix:"https://"
+              then (
+                let%bind _ =
+                  page_call
+                    st
+                    ~method_:"Page.navigate"
+                    ~params:(`Assoc [ "url", `String post_login_url ])
+                in
+                let%map () = settle_page st in
+                Ok ())
+              else Deferred.return (Ok ()))
+        in
+        (match switch_res with
+         | Error (d, c, m) -> err d c m
+         | Ok () ->
+           st.awaiting_user <- false;
+           st.handoff_reason <- None;
+           st.handoff_url <- None;
+           let%map url, title = current_url_and_title st in
+           Ixprobe_core.Envelope.success
+             ~result:
+               (`Assoc
+                 [ "session", `String slug_s
+                 ; "mode", `String (mode_string st)
+                 ; "state", `String "ready"
+                 ; "url", `String url
+                 ; "title", `String title
+                 ])
+             ()))
   | Snapshot { interactive_only; max_nodes; out_path } ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m
@@ -1465,7 +1593,12 @@ let run_daemon (config : Config.t) =
     Core_unix.close lock_fd;
     Shutdown.exit 0)
   else (
-    Signal.handle [ Signal.hup ] ~f:ignore;
+    (* Detach into a fresh POSIX session so closing the caller's PTY/shell never
+       delivers SIGHUP to this daemon or to Chrome (which installs its own
+       SIGHUP shutdown handler, overriding SIG_IGN). *)
+    (try ignore (posix_setsid () : int) with
+     | _ -> ());
+    Stdlib.Sys.set_signal Stdlib.Sys.sighup Stdlib.Sys.Signal_ignore;
     let sock_path = Paths.socket_path ~slug:config.slug in
     (try Core_unix.unlink sock_path with _ -> ());
     let profile_dir =
@@ -1484,6 +1617,7 @@ let run_daemon (config : Config.t) =
       ; viewport = config.viewport
       ; awaiting_user = false
       ; handoff_reason = None
+      ; handoff_url = None
       ; last_activity = Time_float.now ()
       ; shutdown_requested = false
       ; refs = String.Table.create ()

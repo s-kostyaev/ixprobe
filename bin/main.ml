@@ -91,7 +91,7 @@ let ensure_daemon
         ~prog:"/bin/sh"
         ~args:
           ([ "-c"
-           ; "exec \"$@\" </dev/null >>\"$IXPROBE_DAEMON_LOG\" 2>&1 &"
+           ; "nohup \"$@\" </dev/null >>\"$IXPROBE_DAEMON_LOG\" 2>&1 &"
            ; "_"
            ; exe
            ]
@@ -184,7 +184,9 @@ let open_command =
          (optional string)
          ~doc:"WxH Viewport size or preset (desktop, mobile, default 1280x800)"
      and headed =
-       flag "--headed" no_arg ~doc:"Launch a visible browser window"
+       flag "--headed" no_arg ~doc:"Launch or switch to a visible browser window"
+     and headless =
+       flag "--headless" no_arg ~doc:"Launch or switch to headless browser mode"
      and ephemeral =
        flag
          "--ephemeral"
@@ -220,7 +222,17 @@ let open_command =
            ~code:"CONFLICTING_PROFILE_FLAGS"
            ~message:"Specify at most one of --ephemeral and --profile-dir."
            ()
+       else if headed && headless
+       then
+         fail
+           ~domain:Ixprobe_core.Error_domain.Contract
+           ~code:"CONFLICTING_MODE_FLAGS"
+           ~message:"Specify at most one of --headed and --headless."
+           ()
        else (
+         let headed_opt =
+           if headed then Some true else if headless then Some false else None
+         in
          let viewport_res =
            match viewport_raw with
            | None -> Ok None
@@ -253,7 +265,7 @@ let open_command =
             | Ok () ->
               send_or_fail
                 ~slug
-                (Ixprobe_protocol.Request.Open { url; viewport })))))
+                (Ixprobe_protocol.Request.Open { url; viewport; headed = headed_opt })))))
 ;;
 
 let handoff_command =
@@ -302,17 +314,32 @@ let handoff_command =
 
 let resume_command =
   Command.async
-    ~summary:"Resume agent control after user login handoff."
+    ~summary:"Resume agent control after user login handoff (headless by default)."
     (let%map_open.Command session = session_flag
+     and headed =
+       flag
+         "--headed"
+         no_arg
+         ~doc:"Keep a visible browser window instead of switching to headless"
      and headless =
        flag
          "--headless"
          no_arg
-         ~doc:"Switch back to headless mode on the same profile"
+         ~doc:"Switch back to headless mode (default)"
      in
      fun () ->
        with_slug session (fun slug ->
-         send_or_fail ~slug (Ixprobe_protocol.Request.Resume { headless })))
+       if headed && headless
+       then
+         fail
+           ~domain:Ixprobe_core.Error_domain.Contract
+           ~code:"CONFLICTING_MODE_FLAGS"
+           ~message:"Specify at most one of --headed and --headless."
+           ()
+       else
+         send_or_fail
+           ~slug
+           (Ixprobe_protocol.Request.Resume { headless = not headed })))
 ;;
 
 let reload_command =

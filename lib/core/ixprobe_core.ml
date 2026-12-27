@@ -773,6 +773,8 @@ module A11y = struct
       | _ -> None)
   ;;
 
+  let quote_utf8 s = Yojson.Safe.to_string (`String s)
+
   let compress ?(interactive_only = false) ?(max_nodes = 400) nodes_json =
     let parsed =
       match nodes_json with
@@ -832,7 +834,7 @@ module A11y = struct
               let name_part =
                 if String.is_empty n.name
                 then ""
-                else sprintf " %S" (Utf8.truncate_bytes n.name ~max_bytes:140)
+                else " " ^ quote_utf8 (Utf8.truncate_bytes n.name ~max_bytes:140)
               in
               let prop_tags =
                 let ps = interesting_props n.props in
@@ -851,7 +853,7 @@ module A11y = struct
               let value_part =
                 match n.value with
                 | Some v when is_interactive ->
-                  sprintf ": %S" (Utf8.truncate_bytes v ~max_bytes:100)
+                  ": " ^ quote_utf8 (Utf8.truncate_bytes v ~max_bytes:100)
                 | _ -> ""
               in
               let line =

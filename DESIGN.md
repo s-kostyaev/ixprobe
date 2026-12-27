@@ -123,24 +123,28 @@ human check), it invokes:
 ixprobe handoff [--session <slug>] [--url <url>] [--reason <text>]
 ```
 
-`handoff` flushes and stops any headless browser for that session, relaunches a
-**visible (`headed`)** Chrome window on the exact same persistent profile
-directory navigated to the target (or current) URL with CDP still attached, and
-returns immediately with `state: "awaiting_user"` and a `next` instruction to
-ask the user to sign in.
+`handoff` flushes and stops any CDP browser for that session, launches a
+**plain, un-instrumented** visible Chrome window (without
+`--remote-debugging-port`) on the exact same persistent profile directory at
+the target (or current) URL, and returns immediately with `mode: "handoff"`,
+`cdp_attached: false`, `state: "awaiting_user"`, and a `next` instruction to
+ask the user to sign in. Because no remote debugging port is open during login,
+OAuth/SSO providers (such as Google Sign-In) accept the browser and no agent
+can eavesdrop on credentials. While awaiting the user, browser-driving commands
+fail closed with `SESSION_AWAITING_USER`.
 
 Once the user confirms sign-in, the agent runs:
 
 ```console
-ixprobe resume [--session <slug>] [--headless]
+ixprobe resume [--session <slug>] [--headed]
 ```
 
-Without `--headless`, `resume` reports the live post-login URL/title in the
-already-open headed window and clears `awaiting_user`. With `--headless`, it
-captures the current post-login URL, closes the visible window cleanly so
-session state flushes to disk, relaunches headless Chrome on the same profile at
-that exact URL, and returns the live page summary. No credentials ever pass
-through the agent.
+By default `resume` cleanly stops the plain login window (flushing cookies and
+storage to disk if still open; a no-op if the user already closed it),
+relaunches **headless** Chrome under CDP on the same profile at the handoff
+URL, and returns the live page summary. Pass `--headed` to keep a visible
+CDP-controlled window (useful when an external site returns 403 to headless
+Chrome even with valid cookies). No credentials ever pass through the agent.
 
 ## Commands (v0.1)
 
@@ -159,11 +163,11 @@ or on failure (exit code 1):
 Commands:
 
 - `ixprobe about` — name and version.
-- `ixprobe open <url> [--session S] [--headed] [--ephemeral] [--profile-dir P] [--cdp URL] [--browser-bin P] [--viewport WxH] [--idle-timeout SEC]`
+- `ixprobe open <url> [--session S] [--headed | --headless] [--ephemeral] [--profile-dir P] [--cdp URL] [--browser-bin P] [--viewport WxH] [--idle-timeout SEC]`
 - `ixprobe reload [--session S]`
 - `ixprobe resize <WxH> [--session S]`
 - `ixprobe handoff [--session S] [--url URL] [--reason TEXT]`
-- `ixprobe resume [--session S] [--headless]`
+- `ixprobe resume [--session S] [--headed]`
 - `ixprobe snapshot [--session S] [--interactive-only] [--max-nodes N] [--out PATH]`
 - `ixprobe inspect <ref|css> [--session S]`
 - `ixprobe click <ref|css> [--session S]`

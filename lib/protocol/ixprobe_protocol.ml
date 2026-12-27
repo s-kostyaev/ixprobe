@@ -9,6 +9,7 @@ module Request = struct
     | Open of
         { url : string
         ; viewport : Ixprobe_core.Viewport.t option
+        ; headed : bool option
         }
     | Reload
     | Resize of Ixprobe_core.Viewport.t
@@ -64,12 +65,13 @@ module Request = struct
       match t with
       | Ping -> "ping", []
       | Status -> "status", []
-      | Open { url; viewport } ->
+      | Open { url; viewport; headed } ->
         ( "open"
         , List.filter_opt
             [ Some ("url", `String url)
             ; Option.map viewport ~f:(fun vp ->
                 "viewport", Ixprobe_core.Viewport.to_yojson vp)
+            ; Option.map headed ~f:(fun h -> "headed", `Bool h)
             ] )
       | Reload -> "reload", []
       | Resize vp -> "resize", [ "viewport", Ixprobe_core.Viewport.to_yojson vp ]
@@ -135,6 +137,13 @@ module Request = struct
     | _ -> Error (sprintf "Invalid optional string field %S." k)
   ;;
 
+  let opt_bool_field fields k =
+    match assoc_find fields k with
+    | None | Some `Null -> Ok None
+    | Some (`Bool b) -> Ok (Some b)
+    | _ -> Error (sprintf "Invalid optional boolean field %S." k)
+  ;;
+
   let bool_field ~default fields k =
     match assoc_find fields k with
     | None | Some `Null -> Ok default
@@ -179,7 +188,8 @@ module Request = struct
            | None | Some `Null -> Ok None
            | Some v -> parse_viewport v >>| Option.some
          in
-         Ok (Open { url; viewport })
+         let%bind headed = opt_bool_field fields "headed" in
+         Ok (Open { url; viewport; headed })
        | "reload" -> Ok Reload
        | "resize" ->
          (match assoc_find fields "viewport" with
@@ -190,7 +200,7 @@ module Request = struct
          let%bind reason = opt_string_field fields "reason" in
          Ok (Handoff { url; reason })
        | "resume" ->
-         let%bind headless = bool_field ~default:false fields "headless" in
+         let%bind headless = bool_field ~default:true fields "headless" in
          Ok (Resume { headless })
        | "snapshot" ->
          let%bind interactive_only =
