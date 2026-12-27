@@ -122,6 +122,10 @@ Serve keeps the host daemon alive across close for sandboxed clients:
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe status --session hosted | jq -c '{ok, mode: .result.mode}'
   {"ok":true,"mode":"stopped"}
 
-  $ pkill -f "daemon-serve --session hosted" >/dev/null 2>&1 || true
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe close --shutdown --session hosted
+  {"ok":true,"result":{"session":"hosted","closed":true}}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe status --session hosted | jq -c '{ok, code: .error.code}'
+  {"ok":false,"code":"SESSION_NOT_RUNNING"}
 
   $ kill "$MOCK_PID" 2>/dev/null || true

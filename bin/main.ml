@@ -605,10 +605,16 @@ let status_command =
 let close_command =
   Command.async
     ~summary:"Close the session browser and stop its daemon."
-    (let%map_open.Command session = session_flag in
+    (let%map_open.Command session = session_flag
+     and shutdown =
+       flag
+         "--shutdown"
+         no_arg
+         ~doc:"Also stop a persistent host daemon started with `ixprobe serve`"
+     in
      fun () ->
        with_slug session (fun slug ->
-         send_or_fail ~slug Ixprobe_protocol.Request.Close))
+         send_or_fail ~slug (Ixprobe_protocol.Request.Close { shutdown })))
 ;;
 
 let daemon_command =

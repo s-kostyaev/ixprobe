@@ -1564,7 +1564,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                Ixprobe_core.Error_domain.Protocol
                "CDP_PROTOCOL_ERROR"
                "Unexpected Page.captureScreenshot response.")))
-  | Close ->
+  | Close { shutdown } ->
     let%bind () = stop_browser st in
     (match st.config.profile_mode with
      | Config.Ephemeral -> safe_remove_tree st.profile_dir
@@ -1573,10 +1573,11 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
     st.handoff_reason <- None;
     st.handoff_url <- None;
     Hashtbl.clear st.refs;
-    if not st.config.stay_alive then st.shutdown_requested <- true;
+    let will_shutdown = shutdown || not st.config.stay_alive in
+    if will_shutdown then st.shutdown_requested <- true;
     let fields =
       [ "session", `String slug_s; "closed", `Bool true ]
-      @ if st.config.stay_alive then [ "daemon_kept_alive", `Bool true ] else []
+      @ if not will_shutdown then [ "daemon_kept_alive", `Bool true ] else []
     in
     Deferred.return (Ixprobe_core.Envelope.success ~result:(`Assoc fields) ())
 ;;

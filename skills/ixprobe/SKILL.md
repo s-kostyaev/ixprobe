@@ -114,7 +114,8 @@ When you hit a login screen, SSO redirect, MFA prompt, passkey, or human check:
   one outside the sandbox with `ixprobe serve --session <name>`. Once running
   on the host, `open`, `handoff`, `resume`, `snapshot`, `check`, `screenshot`,
   and `close` all work transparently over the allowed Unix socket (and `close`
-  keeps the host socket alive for future runs).
+  keeps the host socket alive for future runs; use `ixprobe close --shutdown`
+  on the host to stop a `serve` daemon completely).
 
 ## Error handling
 
