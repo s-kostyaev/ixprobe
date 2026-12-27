@@ -22,6 +22,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y jq pkg-config python3
+          chown -R opam:opam "$GITHUB_WORKSPACE"
 
       - name: Cache opam switch
         id: opam-cache
@@ -44,7 +45,6 @@ jobs:
 
       - name: Build and test
         run: |
-          chown -R opam:opam "$GITHUB_WORKSPACE"
           sudo -u opam env HOME=/home/opam OPAMROOT="$OPAMROOT" OPAMYES="$OPAMYES" OPAMCOLOR="$OPAMCOLOR" bash -eo pipefail -c '
             eval $(opam env)
             dune build @install
