@@ -110,8 +110,13 @@ let%expect_test "Protocol request JSON roundtrip" =
         { url = "http://localhost:5173"
         ; viewport = Some { width = 1280; height = 800 }
         ; headed = Some true
+        ; session_opts = None
         }
-    ; Handoff { url = Some "https://app.test/login"; reason = Some "SSO" }
+    ; Handoff
+        { url = Some "https://app.test/login"
+        ; reason = Some "SSO"
+        ; session_opts = None
+        }
     ; Resume { headless = true }
     ; Click { target = "e2" }
     ; Screenshot
@@ -120,14 +125,21 @@ let%expect_test "Protocol request JSON roundtrip" =
         ; selector = Some "e1"
         ; annotate = true
         }
+    ; Close { shutdown = true }
+    ; Host_status
+    ; Host_shutdown
     ]
   in
   List.iter reqs ~f:(fun r ->
-    let json = Ixprobe_protocol.Request.to_yojson r in
-    match Ixprobe_protocol.Request.of_yojson json with
-    | Ok _ -> print_endline "ok"
+    let json = Ixprobe_protocol.Request.to_yojson ~session:"demo" r in
+    match Ixprobe_protocol.Request.of_yojson_envelope json with
+    | Ok (Some "demo", _) -> print_endline "ok"
+    | Ok _ -> print_endline "bad-session"
     | Error e -> printf "err: %s\n" e);
   [%expect {|
+    ok
+    ok
+    ok
     ok
     ok
     ok

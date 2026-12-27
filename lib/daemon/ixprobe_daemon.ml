@@ -18,8 +18,10 @@ module Paths = struct
          else Filename.concat home ".local/state/ixprobe")
   ;;
 
+  let sessions_root () = Filename.concat (state_root ()) "sessions"
+
   let session_dir ~slug =
-    Filename.concat (Filename.concat (state_root ()) "sessions") (Ixprobe_core.Slug.to_string slug)
+    Filename.concat (sessions_root ()) (Ixprobe_core.Slug.to_string slug)
   ;;
 
   let socket_path ~slug =
@@ -32,6 +34,20 @@ module Paths = struct
       let uid = Core_unix.getuid () in
       sprintf "/tmp/ixp-%d-%s.sock" uid digest)
   ;;
+
+  let host_socket_path () =
+    let dir = sessions_root () in
+    let candidate = Filename.concat dir "host.sock" in
+    if String.length candidate < 96
+    then candidate
+    else (
+      let digest = Ixprobe_core.Sha256.hex dir |> Fn.flip String.prefix 16 in
+      let uid = Core_unix.getuid () in
+      sprintf "/tmp/ixp-host-%d-%s.sock" uid digest)
+  ;;
+
+  let host_lock_path () = Filename.concat (sessions_root ()) "host.lock"
+  let host_log_path () = Filename.concat (sessions_root ()) "host.log"
   let lock_path ~slug = Filename.concat (session_dir ~slug) "lifecycle.lock"
   let log_path ~slug = Filename.concat (session_dir ~slug) "daemon.log"
   let artifacts_dir ~slug = Filename.concat (session_dir ~slug) "artifacts"
@@ -673,6 +689,13 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
       | Some _, _ -> next
       | None, "SESSION_AWAITING_USER" ->
         Some (sprintf "ixprobe resume --session %s" slug_s)
+      | None, "BROWSER_LAUNCH_FAILED"
+        when String.is_substring message ~substring:"sandbox_extension_issue_file_to_process"
+             || String.is_substring message ~substring:"Operation not permitted"
+             || String.is_substring message ~substring:"Permission denied" ->
+        Some
+          "Chrome cannot launch inside a sandbox. Ask the user to start the \
+           host daemon outside the sandbox with `ixprobe serve`, then retry."
       | _ -> None
     in
     Deferred.return (Ixprobe_core.Envelope.failure ?next ~domain ~code ~message ())
@@ -683,6 +706,11 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
       (Ixprobe_core.Envelope.success
          ~result:(`Assoc [ "pong", `Bool true; "session", `String slug_s ])
          ())
+  | Host_status | Host_shutdown ->
+    err
+      Ixprobe_core.Error_domain.Contract
+      "NOT_HOST_DAEMON"
+      "This command is only supported by the multi-session host daemon (`ixprobe serve`)."
   | Status ->
     let%map url, title =
       match st.browser, st.cdp with
@@ -720,7 +748,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
       | None -> []
     in
     Ixprobe_core.Envelope.success ~result:(`Assoc base_fields) ()
-  | Open { url; viewport; headed } ->
+  | Open { url; viewport; headed; session_opts = _ } ->
     if not
          (String.is_prefix url ~prefix:"http://"
           || String.is_prefix url ~prefix:"https://"
@@ -809,7 +837,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                    ; "viewport", Ixprobe_core.Viewport.to_yojson vp
                    ])
                ())))
-  | Handoff { url; reason } ->
+  | Handoff { url; reason; session_opts = _ } ->
     let%bind target_url =
       match url with
       | Some u when not (String.is_empty u) -> Deferred.return u
@@ -1582,6 +1610,30 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
     Deferred.return (Ixprobe_core.Envelope.success ~result:(`Assoc fields) ())
 ;;
 
+let make_state (config : Config.t) =
+  let profile_dir =
+    match config.profile_mode with
+    | Config.Persistent -> Paths.persistent_profile_dir ~slug:config.slug
+    | Config.Ephemeral -> Paths.ephemeral_profile_dir ~slug:config.slug
+    | Config.Explicit p -> p
+  in
+  { config
+  ; profile_dir
+  ; browser = None
+  ; cdp = None
+  ; target_session_id = None
+  ; headed = config.initial_headed
+  ; viewport = config.viewport
+  ; awaiting_user = false
+  ; handoff_reason = None
+  ; handoff_url = None
+  ; last_activity = Time_float.now ()
+  ; shutdown_requested = false
+  ; refs = String.Table.create ()
+  ; events = Ixprobe_cdp.Events.create ()
+  }
+;;
+
 let run_daemon (config : Config.t) =
   let sdir = Paths.session_dir ~slug:config.slug in
   Core_unix.mkdir_p ~perm:0o700 sdir;
@@ -1608,29 +1660,7 @@ let run_daemon (config : Config.t) =
     Stdlib.Sys.set_signal Stdlib.Sys.sighup Stdlib.Sys.Signal_ignore;
     let sock_path = Paths.socket_path ~slug:config.slug in
     (try Core_unix.unlink sock_path with _ -> ());
-    let profile_dir =
-      match config.profile_mode with
-      | Config.Persistent -> Paths.persistent_profile_dir ~slug:config.slug
-      | Config.Ephemeral -> Paths.ephemeral_profile_dir ~slug:config.slug
-      | Config.Explicit p -> p
-    in
-    let st =
-      { config
-      ; profile_dir
-      ; browser = None
-      ; cdp = None
-      ; target_session_id = None
-      ; headed = config.initial_headed
-      ; viewport = config.viewport
-      ; awaiting_user = false
-      ; handoff_reason = None
-      ; handoff_url = None
-      ; last_activity = Time_float.now ()
-      ; shutdown_requested = false
-      ; refs = String.Table.create ()
-      ; events = Ixprobe_cdp.Events.create ()
-      }
-    in
+    let st = make_state config in
     let seq = Throttle.Sequencer.create ~continue_on_error:true () in
     let shutdown_ivar = Ivar.create () in
     let trigger_shutdown () = Ivar.fill_if_empty shutdown_ivar () in
@@ -1686,8 +1716,243 @@ let run_daemon (config : Config.t) =
     Shutdown.exit 0)
 ;;
 
-let send_request ~slug ?(timeout = Time_float.Span.of_sec 60.) req =
-  let sock_path = Paths.socket_path ~slug in
+module Host_config = struct
+  type t =
+    { cdp_endpoint : string option
+    ; browser_bin : string option
+    ; default_headed : bool
+    ; default_viewport : Ixprobe_core.Viewport.t
+    ; default_session_idle_sec : int
+    }
+end
+
+let run_host_daemon (hcfg : Host_config.t) =
+  let sroot = Paths.sessions_root () in
+  Core_unix.mkdir_p ~perm:0o700 sroot;
+  let lock_fd =
+    Core_unix.openfile
+      (Paths.host_lock_path ())
+      ~mode:[ O_RDWR; O_CREAT; O_CLOEXEC ]
+      ~perm:0o600
+  in
+  let locked =
+    try Core_unix.flock lock_fd Core_unix.Flock_command.lock_exclusive with
+    | _ -> false
+  in
+  if not locked
+  then (
+    Core_unix.close lock_fd;
+    Shutdown.exit 0)
+  else (
+    (try ignore (posix_setsid () : int) with
+     | _ -> ());
+    Stdlib.Sys.set_signal Stdlib.Sys.sighup Stdlib.Sys.Signal_ignore;
+    let sock_path = Paths.host_socket_path () in
+    (try Core_unix.unlink sock_path with _ -> ());
+    let sessions : (state * unit Throttle.Sequencer.t) String.Table.t =
+      String.Table.create ()
+    in
+    let shutdown_ivar = Ivar.create () in
+    let trigger_shutdown () = Ivar.fill_if_empty shutdown_ivar () in
+    let create_session_entry ~slug ~headed ?viewport ?session_opts () =
+      let slug_s = Ixprobe_core.Slug.to_string slug in
+      let sdir = Paths.session_dir ~slug in
+      Core_unix.mkdir_p ~perm:0o700 sdir;
+      let profile_mode, cdp_endpoint, browser_bin, idle_timeout_sec =
+        match session_opts with
+        | Some (o : Ixprobe_protocol.Request.session_opts) ->
+          let pm =
+            if o.ephemeral
+            then Config.Ephemeral
+            else (
+              match o.profile_dir with
+              | Some p -> Config.Explicit p
+              | None -> Config.Persistent)
+          in
+          ( pm
+          , Option.first_some o.cdp_endpoint hcfg.cdp_endpoint
+          , Option.first_some o.browser_bin hcfg.browser_bin
+          , o.idle_timeout_sec )
+        | None ->
+          ( Config.Persistent
+          , hcfg.cdp_endpoint
+          , hcfg.browser_bin
+          , hcfg.default_session_idle_sec )
+      in
+      let cfg : Config.t =
+        { slug
+        ; profile_mode
+        ; cdp_endpoint
+        ; browser_bin
+        ; initial_headed = Option.value headed ~default:hcfg.default_headed
+        ; viewport = Option.value viewport ~default:hcfg.default_viewport
+        ; idle_timeout_sec
+        ; stay_alive = true
+        }
+      in
+      let entry = make_state cfg, Throttle.Sequencer.create ~continue_on_error:true () in
+      Hashtbl.set sessions ~key:slug_s ~data:entry;
+      entry
+    in
+    let handle_host_line line =
+      match Or_error.try_with (fun () -> Yojson.Safe.from_string line) with
+      | Error _ ->
+        Deferred.return
+          ( Ixprobe_core.Envelope.failure
+              ~domain:Ixprobe_core.Error_domain.Protocol
+              ~code:"INVALID_JSON"
+              ~message:"Host daemon received invalid JSON request."
+              ()
+          , false )
+      | Ok json ->
+        (match Ixprobe_protocol.Request.of_yojson_envelope json with
+         | Error msg ->
+           Deferred.return
+             ( Ixprobe_core.Envelope.failure
+                 ~domain:Ixprobe_core.Error_domain.Contract
+                 ~code:"INVALID_REQUEST"
+                 ~message:msg
+                 ()
+             , false )
+         | Ok (_, Ping) ->
+           Deferred.return
+             ( Ixprobe_core.Envelope.success
+                 ~result:(`Assoc [ "pong", `Bool true; "host", `Bool true ])
+                 ()
+             , false )
+         | Ok (_, Host_status) ->
+           let entries =
+             Hashtbl.to_alist sessions
+             |> List.sort ~compare:(fun (a, _) (b, _) -> String.compare a b)
+             |> List.map ~f:(fun (name, (st, _)) ->
+               `Assoc
+                 [ "session", `String name
+                 ; "mode", `String (mode_string st)
+                 ; "state", `String (if st.awaiting_user then "awaiting_user" else "ready")
+                 ; "profile_mode", `String (profile_mode_string st)
+                 ; "url", `String (Option.value st.handoff_url ~default:(Ixprobe_cdp.Events.current_url st.events))
+                 ])
+           in
+           Deferred.return
+             ( Ixprobe_core.Envelope.success
+                 ~result:
+                   (`Assoc
+                     [ "host", `Bool true
+                     ; "socket", `String sock_path
+                     ; "active_sessions", `Int (List.length entries)
+                     ; "sessions", `List entries
+                     ])
+                 ()
+             , false )
+         | Ok (_, Host_shutdown) ->
+           Deferred.return
+             ( Ixprobe_core.Envelope.success
+                 ~result:(`Assoc [ "host", `Bool true; "stopped", `Bool true ])
+                 ()
+             , true )
+         | Ok (session_opt, req) ->
+           let raw_slug = Option.value session_opt ~default:"default" in
+           (match Ixprobe_core.Slug.of_string raw_slug with
+            | Error msg ->
+              Deferred.return
+                ( Ixprobe_core.Envelope.failure
+                    ~domain:Ixprobe_core.Error_domain.Contract
+                    ~code:"INVALID_SESSION"
+                    ~message:msg
+                    ()
+                , false )
+            | Ok slug ->
+              let slug_s = Ixprobe_core.Slug.to_string slug in
+              (match Hashtbl.find sessions slug_s, req with
+               | Some (st, seq), Close { shutdown = _ } ->
+                 let%map resp =
+                   Throttle.enqueue seq (fun () ->
+                     let%map r = handle_request st (Close { shutdown = false }) in
+                     Hashtbl.remove sessions slug_s;
+                     r)
+                 in
+                 resp, false
+               | Some (st, seq), _ ->
+                 let%map resp =
+                   Throttle.enqueue seq (fun () -> handle_request st req)
+                 in
+                 resp, false
+               | None, Open { viewport; headed; session_opts; _ } ->
+                 let st, seq =
+                   create_session_entry ~slug ~headed ?viewport ?session_opts ()
+                 in
+                 let%map resp =
+                   Throttle.enqueue seq (fun () -> handle_request st req)
+                 in
+                 resp, false
+               | None, Handoff { session_opts; _ } ->
+                 let st, seq =
+                   create_session_entry ~slug ~headed:(Some true) ?session_opts ()
+                 in
+                 let%map resp =
+                   Throttle.enqueue seq (fun () -> handle_request st req)
+                 in
+                 resp, false
+               | None, _ ->
+                 Deferred.return
+                   ( Ixprobe_core.Envelope.failure
+                       ~next:(sprintf "ixprobe open <url> --session %s" slug_s)
+                       ~domain:Ixprobe_core.Error_domain.Contract
+                       ~code:"SESSION_NOT_RUNNING"
+                       ~message:(sprintf "Session %S is not running." slug_s)
+                       ()
+                   , false ))))
+    in
+    let%bind server =
+      Tcp.Server.create
+        ~on_handler_error:`Ignore
+        (Tcp.Where_to_listen.of_file sock_path)
+        (fun _addr reader writer ->
+          match%bind Reader.read_line reader with
+          | `Eof -> return ()
+          | `Ok line ->
+            let%bind response, should_stop = handle_host_line line in
+            Writer.write_line writer (Ixprobe_core.Envelope.render response);
+            let%map () = Writer.flushed writer in
+            if should_stop then trigger_shutdown ())
+    in
+    Signal.handle [ Signal.term; Signal.int ] ~f:(fun _ -> trigger_shutdown ());
+    Clock.every' ~stop:(Ivar.read shutdown_ivar) (Time_float.Span.of_sec 15.) (fun () ->
+      let now = Time_float.now () in
+      let idle_sessions =
+        Hashtbl.to_alist sessions
+        |> List.filter_map ~f:(fun (name, (st, seq)) ->
+          if st.config.idle_timeout_sec > 0 && not st.awaiting_user
+          then (
+            let limit = Time_float.Span.of_int_sec st.config.idle_timeout_sec in
+            if Time_float.Span.( >= ) (Time_float.diff now st.last_activity) limit
+            then Some (name, st, seq)
+            else None)
+          else None)
+      in
+      Deferred.List.iter idle_sessions ~how:`Sequential ~f:(fun (name, st, seq) ->
+        Throttle.enqueue seq (fun () ->
+          let%map () = stop_browser st in
+          (match st.config.profile_mode with
+           | Config.Ephemeral -> safe_remove_tree st.profile_dir
+           | Config.Persistent | Config.Explicit _ -> ());
+          Hashtbl.remove sessions name)));
+    let%bind () = Ivar.read shutdown_ivar in
+    let%bind () = Tcp.Server.close server in
+    let%bind () =
+      Deferred.List.iter (Hashtbl.data sessions) ~how:`Sequential ~f:(fun (st, seq) ->
+        Throttle.enqueue seq (fun () ->
+          let%map () = stop_browser st in
+          match st.config.profile_mode with
+          | Config.Ephemeral -> safe_remove_tree st.profile_dir
+          | Config.Persistent | Config.Explicit _ -> ()))
+    in
+    (try Core_unix.unlink sock_path with _ -> ());
+    Core_unix.close lock_fd;
+    Shutdown.exit 0)
+;;
+
+let send_request_to_socket ~sock_path ?session ?(timeout = Time_float.Span.of_sec 60.) req =
   let where = Tcp.Where_to_connect.of_file sock_path in
   match%map
     Clock.with_timeout
@@ -1696,7 +1961,7 @@ let send_request ~slug ?(timeout = Time_float.Span.of_sec 60.) req =
          Tcp.with_connection where (fun _sock reader writer ->
            Writer.write_line
              writer
-             (Yojson.Safe.to_string (Ixprobe_protocol.Request.to_yojson req));
+             (Yojson.Safe.to_string (Ixprobe_protocol.Request.to_yojson ?session req));
            let%bind () = Writer.flushed writer in
            match%map Reader.read_line reader with
            | `Eof -> failwith "Daemon closed connection before replying."
@@ -1705,4 +1970,12 @@ let send_request ~slug ?(timeout = Time_float.Span.of_sec 60.) req =
   | `Timeout -> Error `Timeout
   | `Result (Error err) -> Error (`Connect (Error.to_string_hum err))
   | `Result (Ok line) -> Ok line
+;;
+
+let send_request ~slug ?timeout req =
+  send_request_to_socket ~sock_path:(Paths.socket_path ~slug) ?timeout req
+;;
+
+let send_host_request ?session ?timeout req =
+  send_request_to_socket ~sock_path:(Paths.host_socket_path ()) ?session ?timeout req
 ;;
