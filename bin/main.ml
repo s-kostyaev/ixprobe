@@ -187,7 +187,15 @@ let ensure_daemon
          wait_ready 100))
 ;;
 
-let ensure_host_daemon ~cdp ~browser_bin ~headed ~viewport ~idle_timeout () =
+let ensure_host_daemon
+      ~cdp
+      ~browser_bin
+      ~headed
+      ~viewport
+      ~idle_timeout
+      ~render_idle_timeout
+      ()
+  =
   if%bind host_alive ()
   then Deferred.return (Ok ())
   else (
@@ -215,6 +223,8 @@ let ensure_host_daemon ~cdp ~browser_bin ~headed ~viewport ~idle_timeout () =
             ; sprintf "%dx%d" viewport.Ixprobe_core.Viewport.width viewport.height
             ; "--idle-timeout"
             ; Int.to_string idle_timeout
+            ; "--render-idle-timeout"
+            ; Int.to_string render_idle_timeout
             ]
           ; (if headed then [ "--headed" ] else [])
           ; Option.value_map cdp ~default:[] ~f:(fun u -> [ "--cdp"; u ])
@@ -949,6 +959,11 @@ let host_daemon_command =
          "--idle-timeout"
          (optional_with_default 900 int)
          ~doc:"Per-session browser idle timeout in seconds"
+     and render_idle_timeout =
+       flag
+         "--render-idle-timeout"
+         (optional_with_default 180 int)
+         ~doc:"Warm ephemeral render browser idle timeout in seconds (0 disables)"
      in
      fun () ->
        let viewport =
@@ -962,6 +977,7 @@ let host_daemon_command =
          ; default_headed = headed
          ; default_viewport = viewport
          ; default_session_idle_sec = idle_timeout
+         ; render_idle_sec = render_idle_timeout
          })
 ;;
 
@@ -983,6 +999,11 @@ let serve_command =
          "--idle-timeout"
          (optional_with_default 900 int)
          ~doc:"SEC Per-session browser idle timeout in seconds (0 disables, default 900)"
+     and render_idle_timeout =
+       flag
+         "--render-idle-timeout"
+         (optional_with_default 180 int)
+         ~doc:"SEC Warm ephemeral render browser idle timeout in seconds (0 disables, default 180)"
      and foreground =
        flag
          "--foreground"
@@ -1064,6 +1085,7 @@ let serve_command =
                ; default_headed = headed
                ; default_viewport = viewport
                ; default_session_idle_sec = idle_timeout
+               ; render_idle_sec = render_idle_timeout
                }
            else (
              match%bind
@@ -1073,6 +1095,7 @@ let serve_command =
                  ~headed
                  ~viewport
                  ~idle_timeout
+                 ~render_idle_timeout
                  ()
              with
              | Error (domain, code, message, next) -> fail ?next ~domain ~code ~message ()
