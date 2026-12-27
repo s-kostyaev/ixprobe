@@ -146,3 +146,61 @@ let%expect_test "Protocol request JSON roundtrip" =
     ok
     ok |}]
 ;;
+
+let%expect_test "Public_host blocks private, loopback, metadata, and alternate IP literals" =
+  let cases =
+    [ "127.0.0.1"
+    ; "127.1"
+    ; "0x7f000001"
+    ; "10.0.0.1"
+    ; "172.16.0.5"
+    ; "192.168.1.1"
+    ; "169.254.169.254"
+    ; "100.64.0.1"
+    ; "::1"
+    ; "fe80::1"
+    ; "fc00::1"
+    ; "::ffff:127.0.0.1"
+    ; "2001:db8::1"
+    ; "8.8.8.8"
+    ; "2606:4700:4700::1111"
+    ]
+  in
+  List.iter cases ~f:(fun ip ->
+    printf "%-22s -> %b\n" ip (Ixprobe_core.Public_host.is_public_ip ip));
+  [%expect {|
+    127.0.0.1              -> false
+    127.1                  -> false
+    0x7f000001             -> false
+    10.0.0.1               -> false
+    172.16.0.5             -> false
+    192.168.1.1            -> false
+    169.254.169.254        -> false
+    100.64.0.1             -> false
+    ::1                    -> false
+    fe80::1                -> false
+    fc00::1                -> false
+    ::ffff:127.0.0.1       -> false
+    2001:db8::1            -> false
+    8.8.8.8                -> true
+    2606:4700:4700::1111   -> true |}]
+;;
+
+let%expect_test "Page_classifier classifies status codes and page gates" =
+  let long_body = String.make 260 'a' in
+  printf "%s\n" (Ixprobe_core.Page_classifier.classify ~status:401 long_body);
+  printf "%s\n" (Ixprobe_core.Page_classifier.classify ~status:403 long_body);
+  printf "%s\n" (Ixprobe_core.Page_classifier.classify ~status:200 "Please verify you are human");
+  printf "%s\n" (Ixprobe_core.Page_classifier.classify ~status:200 "Sign in to continue");
+  printf "%s\n" (Ixprobe_core.Page_classifier.classify ~status:200 "Subscribe to read the full article");
+  printf "%s\n" (Ixprobe_core.Page_classifier.classify ~status:200 "short");
+  printf "%s\n" (Ixprobe_core.Page_classifier.classify ~status:200 long_body);
+  [%expect {|
+    login-wall
+    bot-challenge
+    bot-challenge
+    login-wall
+    paywall
+    empty
+    content |}]
+;;

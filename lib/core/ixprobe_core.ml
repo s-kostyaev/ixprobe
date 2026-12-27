@@ -888,3 +888,307 @@ module A11y = struct
     }
   ;;
 end
+
+module Public_host = struct
+  let non_public_suffixes =
+    [ ".localhost"; ".local"; ".internal"; ".home.arpa"; ".localdomain" ]
+  ;;
+
+  let is_public_ipv4_tuple (a, b, c, _d) =
+    not
+      (a = 0
+       || a = 10
+       || (a = 100 && b >= 64 && b <= 127)
+       || a = 127
+       || (a = 169 && b = 254)
+       || (a = 172 && b >= 16 && b <= 31)
+       || (a = 192 && b = 0 && (c = 0 || c = 2))
+       || (a = 192 && b = 168)
+       || (a = 198 && (b = 18 || b = 19))
+       || (a = 198 && b = 51 && c = 100)
+       || (a = 203 && b = 0 && c = 113)
+       || a >= 224)
+  ;;
+
+  let parse_c_int_part s =
+    if String.is_empty s
+    then None
+    else if String.is_prefix s ~prefix:"0x" || String.is_prefix s ~prefix:"0X"
+    then (
+      let rest = String.drop_prefix s 2 in
+      if String.is_empty rest || not (String.for_all rest ~f:Char.is_hex_digit)
+      then None
+      else Int64.of_string_opt ("0x" ^ rest))
+    else if String.length s > 1 && Char.equal s.[0] '0'
+    then (
+      if not (String.for_all s ~f:(fun c -> Char.(c >= '0' && c <= '7')))
+      then None
+      else Int64.of_string_opt ("0o" ^ s))
+    else if String.for_all s ~f:Char.is_digit
+    then Int64.of_string_opt s
+    else None
+  ;;
+
+  (* Parses standard dotted decimal and legacy inet_aton forms (127.1, 0x7f000001, etc.). *)
+  let parse_ipv4_literal s =
+    let parts = String.split s ~on:'.' in
+    let open Option.Let_syntax in
+    match parts with
+    | [ p1 ] ->
+      let%bind v = parse_c_int_part p1 in
+      if Int64.(v < 0L || v > 0xFFFFFFFFL)
+      then None
+      else
+        Some
+          ( Int64.to_int_exn (Int64.shift_right_logical v 24) land 0xFF
+          , Int64.to_int_exn (Int64.shift_right_logical v 16) land 0xFF
+          , Int64.to_int_exn (Int64.shift_right_logical v 8) land 0xFF
+          , Int64.to_int_exn v land 0xFF )
+    | [ p1; p2 ] ->
+      let%bind a = parse_c_int_part p1 in
+      let%bind b = parse_c_int_part p2 in
+      if Int64.(a < 0L || a > 255L || b < 0L || b > 0xFFFFFFL)
+      then None
+      else
+        Some
+          ( Int64.to_int_exn a
+          , Int64.to_int_exn (Int64.shift_right_logical b 16) land 0xFF
+          , Int64.to_int_exn (Int64.shift_right_logical b 8) land 0xFF
+          , Int64.to_int_exn b land 0xFF )
+    | [ p1; p2; p3 ] ->
+      let%bind a = parse_c_int_part p1 in
+      let%bind b = parse_c_int_part p2 in
+      let%bind c = parse_c_int_part p3 in
+      if Int64.(a < 0L || a > 255L || b < 0L || b > 255L || c < 0L || c > 0xFFFFL)
+      then None
+      else
+        Some
+          ( Int64.to_int_exn a
+          , Int64.to_int_exn b
+          , Int64.to_int_exn (Int64.shift_right_logical c 8) land 0xFF
+          , Int64.to_int_exn c land 0xFF )
+    | [ p1; p2; p3; p4 ] ->
+      let%bind a = parse_c_int_part p1 in
+      let%bind b = parse_c_int_part p2 in
+      let%bind c = parse_c_int_part p3 in
+      let%bind d = parse_c_int_part p4 in
+      if Int64.(
+           a < 0L || a > 255L || b < 0L || b > 255L || c < 0L || c > 255L || d < 0L || d > 255L)
+      then None
+      else Some (Int64.to_int_exn a, Int64.to_int_exn b, Int64.to_int_exn c, Int64.to_int_exn d)
+    | _ -> None
+  ;;
+
+  let parse_ipv6_literal raw =
+    let s =
+      raw
+      |> String.chop_prefix_if_exists ~prefix:"["
+      |> String.chop_suffix_if_exists ~suffix:"]"
+    in
+    let s =
+      match String.lsplit2 s ~on:'%' with
+      | Some (addr, _) -> addr
+      | None -> s
+    in
+    if not (String.contains s ':')
+    then None
+    else (
+      let parse_group g =
+        if String.is_empty g || String.length g > 4 || not (String.for_all g ~f:Char.is_hex_digit)
+        then None
+        else Int.of_string_opt ("0x" ^ g)
+      in
+      let parse_side side =
+        if String.is_empty side
+        then Some []
+        else (
+          let parts = String.split side ~on:':' in
+          let rec loop acc = function
+            | [] -> Some (List.rev acc)
+            | [ last ] when String.contains last '.' ->
+              (match parse_ipv4_literal last with
+               | None -> None
+               | Some (a, b, c, d) ->
+                 let hi = (a lsl 8) lor b in
+                 let lo = (c lsl 8) lor d in
+                 Some (List.rev (lo :: hi :: acc)))
+            | g :: tl ->
+              (match parse_group g with
+               | None -> None
+               | Some v -> loop (v :: acc) tl)
+          in
+          loop [] parts)
+      in
+      let groups_opt =
+        match String.substr_index_all s ~may_overlap:false ~pattern:"::" with
+        | [] ->
+          (match parse_side s with
+           | Some gs when List.length gs = 8 -> Some gs
+           | _ -> None)
+        | [ idx ] ->
+          let left_s = String.prefix s idx in
+          let right_s = String.drop_prefix s (idx + 2) in
+          (match parse_side left_s, parse_side right_s with
+           | Some l, Some r ->
+             let missing = 8 - (List.length l + List.length r) in
+             if missing < 1
+             then None
+             else Some (l @ List.init missing ~f:(fun _ -> 0) @ r)
+           | _ -> None)
+        | _ -> None
+      in
+      Option.map groups_opt ~f:Array.of_list)
+  ;;
+
+  let is_public_ipv6_groups (g : int array) =
+    if Array.length g <> 8
+    then false
+    else if g.(0) = 0 && g.(1) = 0 && g.(2) = 0 && g.(3) = 0 && g.(4) = 0 && g.(5) = 0xFFFF
+    then (
+      let a = (g.(6) lsr 8) land 0xFF in
+      let b = g.(6) land 0xFF in
+      let c = (g.(7) lsr 8) land 0xFF in
+      let d = g.(7) land 0xFF in
+      is_public_ipv4_tuple (a, b, c, d))
+    else (
+      let b0 = (g.(0) lsr 8) land 0xFF in
+      (* Global unicast 2000::/3, excluding 2001:db8::/32 (documentation). *)
+      let is_global_unicast = b0 land 0xE0 = 0x20 in
+      let is_doc = g.(0) = 0x2001 && g.(1) = 0x0DB8 in
+      is_global_unicast && not is_doc)
+  ;;
+
+  let is_public_ip ip =
+    match parse_ipv4_literal ip with
+    | Some tup -> is_public_ipv4_tuple tup
+    | None ->
+      (match parse_ipv6_literal ip with
+       | Some groups -> is_public_ipv6_groups groups
+       | None -> false)
+  ;;
+
+  type parsed_url =
+    { scheme : string
+    ; host : string
+    }
+
+  let parse_http_url raw =
+    let trimmed = String.strip raw in
+    let scheme, rest =
+      if String.Caseless.is_prefix trimmed ~prefix:"http://"
+      then Some "http", String.drop_prefix trimmed 7
+      else if String.Caseless.is_prefix trimmed ~prefix:"https://"
+      then Some "https", String.drop_prefix trimmed 8
+      else None, ""
+    in
+    match scheme with
+    | None -> Error "URL must use http:// or https://."
+    | Some scheme ->
+      let authority =
+        match String.lfindi rest ~f:(fun _ c -> Char.equal c '/' || Char.equal c '?' || Char.equal c '#') with
+        | Some i -> String.prefix rest i
+        | None -> rest
+      in
+      if String.is_empty authority
+      then Error "URL is missing a hostname."
+      else if String.contains authority '@'
+      then Error "URL must not contain embedded credentials."
+      else (
+        let host =
+          if String.is_prefix authority ~prefix:"["
+          then (
+            match String.index authority ']' with
+            | Some idx -> String.prefix authority (idx + 1)
+            | None -> "")
+          else (
+            match String.lsplit2 authority ~on:':' with
+            | Some (h, _) -> h
+            | None -> authority)
+        in
+        let normalized = String.rstrip host ~drop:(Char.equal '.') |> String.lowercase in
+        if String.is_empty normalized
+        then Error "URL is missing a hostname."
+        else Ok { scheme; host = normalized })
+  ;;
+
+  let classify_host host =
+    let h = String.rstrip host ~drop:(Char.equal '.') |> String.lowercase in
+    if String.is_empty h
+       || String.equal h "localhost"
+       || List.exists non_public_suffixes ~f:(fun suffix -> String.is_suffix h ~suffix)
+    then `Non_public
+    else (
+      match parse_ipv4_literal h with
+      | Some tup -> if is_public_ipv4_tuple tup then `Public_literal else `Non_public
+      | None ->
+        (match parse_ipv6_literal h with
+         | Some groups -> if is_public_ipv6_groups groups then `Public_literal else `Non_public
+         | None ->
+           if not (String.contains h '.') then `Non_public else `Needs_dns h))
+  ;;
+end
+
+module Page_classifier = struct
+  let compact_lower text =
+    text
+    |> String.split_on_chars ~on:[ ' '; '\t'; '\n'; '\r' ]
+    |> List.filter ~f:(Fn.non String.is_empty)
+    |> String.concat ~sep:" "
+    |> String.lowercase
+  ;;
+
+  let contains_any haystack needles =
+    List.exists needles ~f:(fun n -> String.is_substring haystack ~substring:n)
+  ;;
+
+  let challenge_needles =
+    [ "captcha"
+    ; "verify you are human"
+    ; "verify that you are human"
+    ; "verify you are a human"
+    ; "verify that you are a human"
+    ; "automated process"
+    ; "unusual traffic"
+    ; "access denied"
+    ; "request blocked"
+    ; "request was blocked"
+    ; "security challenge"
+    ; "checking your browser"
+    ; "just a moment"
+    ]
+  ;;
+
+  let login_needles =
+    [ "sign in to continue"; "log in to continue"; "authentication required" ]
+  ;;
+
+  let paywall_needles =
+    [ "subscribe to continue"
+    ; "subscribe to read"
+    ; "subscription required"
+    ; "purchase this article"
+    ; "institutional access"
+    ; "access through your institution"
+    ]
+  ;;
+
+  let classify ?status text =
+    match status with
+    | Some 401 -> "login-wall"
+    | Some 402 -> "paywall"
+    | Some (403 | 429) -> "bot-challenge"
+    | Some code when code >= 400 -> "http-error"
+    | _ ->
+      let compact = compact_lower text in
+      let len = String.length compact in
+      if len < 4000 && contains_any compact challenge_needles
+      then "bot-challenge"
+      else if len < 3000 && contains_any compact login_needles
+      then "login-wall"
+      else if len < 5000 && contains_any compact paywall_needles
+      then "paywall"
+      else if len < 200
+      then "empty"
+      else "content"
+  ;;
+end

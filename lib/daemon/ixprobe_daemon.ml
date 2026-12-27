@@ -680,6 +680,698 @@ let action_envelope st ~action ~prev_url ~since_seq ?(extra = []) () =
   Ixprobe_core.Envelope.success ~result:(`Assoc base) ()
 ;;
 
+let version_string = "0.1.0"
+
+let int_field fields k =
+  match assoc_find fields k with
+  | Some (`Int i) -> Some i
+  | Some (`Float f) -> Some (Int.of_float f)
+  | _ -> None
+;;
+
+let bool_field fields k =
+  match assoc_find fields k with
+  | Some (`Bool b) -> Some b
+  | _ -> None
+;;
+
+let parse_chrome_major version =
+  let rest =
+    match String.substr_index version ~pattern:"/" with
+    | Some idx -> String.drop_prefix version (idx + 1)
+    | None -> version
+  in
+  match String.lsplit2 rest ~on:'.' with
+  | Some (maj, _) when not (String.is_empty maj) && String.for_all maj ~f:Char.is_digit -> maj
+  | _ -> "136"
+;;
+
+let render_on_cdp
+      cdp
+      ~ephemeral_context
+      ~headed
+      ~session_name
+      ~url
+      ~rendered_dom_path
+      ~raw_response_path
+      ~metadata_path
+      ~public_only
+      ~block_media
+      ~max_requests
+      ~max_artifact_bytes
+      ~wait_ms
+  =
+  let host_guard = Ixprobe_cdp.Host_guard.create () in
+  let err ?next domain code message =
+    Deferred.return (Ixprobe_core.Envelope.failure ?next ~domain ~code ~message ())
+  in
+  let url_valid_res =
+    if public_only
+    then (
+      match Ixprobe_core.Public_host.parse_http_url url with
+      | Error msg -> Deferred.return (Error msg)
+      | Ok { scheme; host } ->
+        (match%map Ixprobe_cdp.Host_guard.is_public_host host_guard ~scheme host with
+         | true -> Ok ()
+         | false -> Error "URL does not resolve to a public HTTP/HTTPS address."))
+    else if String.is_prefix url ~prefix:"http://"
+            || String.is_prefix url ~prefix:"https://"
+            || String.is_prefix url ~prefix:"about:"
+    then Deferred.return (Ok ())
+    else Deferred.return (Error "URL must use http:// or https://.")
+  in
+  match%bind url_valid_res with
+  | Error msg -> err Ixprobe_core.Error_domain.Contract "INVALID_URL" msg
+  | Ok () ->
+    let call_raw ?session_id ?(timeout = Time_float.Span.of_sec 30.) ~method_ ~params () =
+      match%map Ixprobe_cdp.Client.call ?session_id ~timeout cdp ~method_ ~params with
+      | Ok json -> Ok json
+      | Error (`Timeout msg) -> Error (Ixprobe_core.Error_domain.Timeout, "CDP_TIMEOUT", msg)
+      | Error (`Protocol msg) -> Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", msg)
+      | Error (`Target msg) -> Error (Ixprobe_core.Error_domain.Target, "CDP_ERROR", msg)
+    in
+    let browser_context_id_ref = ref None in
+    let target_id_ref = ref None in
+    let listener_id_ref = ref None in
+    Monitor.protect
+      ~finally:(fun () ->
+        Option.iter !listener_id_ref ~f:(fun lid ->
+          Ixprobe_cdp.Client.remove_listener cdp lid);
+        let%bind () =
+          match !target_id_ref with
+          | Some tid ->
+            let%map _ =
+              Ixprobe_cdp.Client.call
+                ~timeout:(Time_float.Span.of_sec 3.)
+                cdp
+                ~method_:"Target.closeTarget"
+                ~params:(`Assoc [ "targetId", `String tid ])
+            in
+            ()
+          | None -> return ()
+        in
+        match !browser_context_id_ref with
+        | Some cid ->
+          let%map _ =
+            Ixprobe_cdp.Client.call
+              ~timeout:(Time_float.Span.of_sec 3.)
+              cdp
+              ~method_:"Target.disposeBrowserContext"
+              ~params:(`Assoc [ "browserContextId", `String cid ])
+          in
+          ()
+        | None -> return ())
+      (fun () ->
+        let%bind () =
+          if not ephemeral_context
+          then return ()
+          else (
+            match%map
+              call_raw
+                ~method_:"Target.createBrowserContext"
+                ~params:(`Assoc [ "disposeOnDetach", `Bool true ])
+                ()
+            with
+            | Ok (`Assoc fields) ->
+              browser_context_id_ref := string_field fields "browserContextId"
+            | _ -> ())
+        in
+        let create_params =
+          `Assoc
+            (List.filter_opt
+               [ Some ("url", `String "about:blank")
+               ; Option.map !browser_context_id_ref ~f:(fun cid ->
+                   "browserContextId", `String cid)
+               ])
+        in
+        match%bind call_raw ~method_:"Target.createTarget" ~params:create_params () with
+        | Error (d, c, m) -> err d c m
+        | Ok (`Assoc tf) ->
+          (match string_field tf "targetId" with
+           | None ->
+             err
+               Ixprobe_core.Error_domain.Protocol
+               "CDP_PROTOCOL_ERROR"
+               "Target.createTarget omitted targetId."
+           | Some tid ->
+             target_id_ref := Some tid;
+             (match%bind
+                call_raw
+                  ~method_:"Target.attachToTarget"
+                  ~params:(`Assoc [ "targetId", `String tid; "flatten", `Bool true ])
+                  ()
+              with
+              | Error (d, c, m) -> err d c m
+              | Ok (`Assoc af) ->
+                (match string_field af "sessionId" with
+                 | None ->
+                   err
+                     Ixprobe_core.Error_domain.Protocol
+                     "CDP_PROTOCOL_ERROR"
+                     "Target.attachToTarget omitted sessionId."
+                 | Some sid ->
+                   let call_tab ?timeout ~method_ ~params () =
+                     call_raw ~session_id:sid ?timeout ~method_ ~params ()
+                   in
+                   let%bind chromium_version =
+                     match%map
+                       call_raw ~method_:"Browser.getVersion" ~params:(`Assoc []) ()
+                     with
+                     | Ok (`Assoc vf) ->
+                       string_field vf "product" |> Option.value ~default:"Chrome"
+                     | _ -> "Chrome"
+                   in
+                   let%bind () =
+                     let dl_params =
+                       `Assoc
+                         (List.filter_opt
+                            [ Some ("behavior", `String "deny")
+                            ; Option.map !browser_context_id_ref ~f:(fun cid ->
+                                "browserContextId", `String cid)
+                            ])
+                     in
+                     let%map _ =
+                       call_raw ~method_:"Browser.setDownloadBehavior" ~params:dl_params ()
+                     in
+                     ()
+                   in
+                   let%bind _ = call_tab ~method_:"Page.enable" ~params:(`Assoc []) () in
+                   let%bind _ = call_tab ~method_:"Runtime.enable" ~params:(`Assoc []) () in
+                   let%bind _ = call_tab ~method_:"Network.enable" ~params:(`Assoc []) () in
+                   let%bind () =
+                     if headed
+                     then return ()
+                     else (
+                       let%bind _ =
+                         call_tab
+                           ~method_:"Emulation.setDeviceMetricsOverride"
+                           ~params:
+                             (`Assoc
+                               [ "width", `Int 1440
+                               ; "height", `Int 900
+                               ; "deviceScaleFactor", `Int 1
+                               ; "mobile", `Bool false
+                               ])
+                           ()
+                       in
+                       let major = parse_chrome_major chromium_version in
+                       let ua =
+                         sprintf
+                           "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+                            AppleWebKit/537.36 (KHTML, like Gecko) \
+                            Chrome/%s.0.0.0 Safari/537.36"
+                           major
+                       in
+                       let%map _ =
+                         call_tab
+                           ~method_:"Emulation.setUserAgentOverride"
+                           ~params:(`Assoc [ "userAgent", `String ua ])
+                           ()
+                       in
+                       ())
+                   in
+                   let%bind _ =
+                     call_tab
+                       ~method_:"Emulation.setLocaleOverride"
+                       ~params:(`Assoc [ "locale", `String "en-US" ])
+                       ()
+                   in
+                   let%bind _ =
+                     call_tab
+                       ~method_:"Emulation.setTimezoneOverride"
+                       ~params:(`Assoc [ "timezoneId", `String "UTC" ])
+                       ()
+                   in
+                   let request_count = ref 0 in
+                   let inflight = String.Hash_set.create () in
+                   let main_frame_id = ref None in
+                   let main_request_id = ref None in
+                   let main_status = ref 200 in
+                   let main_content_type = ref "text/html" in
+                   let main_final_url = ref url in
+                   let redirect_chain_rev = ref [] in
+                   let blocked_resource rt =
+                     String.equal rt "Image"
+                     || String.equal rt "Font"
+                     || String.equal rt "Media"
+                   in
+                   let on_event ~method_ ~params =
+                     match method_, params with
+                     | "Fetch.requestPaused", `Assoc pf ->
+                       (match string_field pf "requestId" with
+                        | None -> ()
+                        | Some rid ->
+                          Int.incr request_count;
+                          let rt = string_field pf "resourceType" |> Option.value ~default:"" in
+                          let req_url =
+                            match assoc_find pf "request" with
+                            | Some (`Assoc rf) -> string_field rf "url" |> Option.value ~default:""
+                            | _ -> ""
+                          in
+                          don't_wait_for
+                            (let%bind allow =
+                               if !request_count > max_requests
+                               then Deferred.return false
+                               else if block_media && blocked_resource rt
+                               then Deferred.return false
+                               else if not public_only
+                               then Deferred.return true
+                               else if String.is_prefix req_url ~prefix:"data:"
+                                       || String.is_prefix req_url ~prefix:"blob:"
+                                       || String.is_prefix req_url ~prefix:"about:"
+                               then Deferred.return true
+                               else Ixprobe_cdp.Host_guard.is_public_http_url host_guard req_url
+                             in
+                             let%map _ =
+                               if allow
+                               then
+                                 Ixprobe_cdp.Client.call
+                                   ~session_id:sid
+                                   ~timeout:(Time_float.Span.of_sec 5.)
+                                   cdp
+                                   ~method_:"Fetch.continueRequest"
+                                   ~params:(`Assoc [ "requestId", `String rid ])
+                               else
+                                 Ixprobe_cdp.Client.call
+                                   ~session_id:sid
+                                   ~timeout:(Time_float.Span.of_sec 5.)
+                                   cdp
+                                   ~method_:"Fetch.failRequest"
+                                   ~params:
+                                     (`Assoc
+                                       [ "requestId", `String rid
+                                       ; "errorReason", `String "BlockedByClient"
+                                       ])
+                             in
+                             ()))
+                     | "Network.requestWillBeSent", `Assoc pf ->
+                       (match string_field pf "requestId" with
+                        | Some rid -> Hash_set.add inflight rid
+                        | None -> ());
+                       let is_doc =
+                         Option.equal String.equal (string_field pf "type") (Some "Document")
+                       in
+                       let matches_frame =
+                         match !main_frame_id, string_field pf "frameId" with
+                         | None, Some _ -> is_doc
+                         | Some mf, Some f -> String.equal mf f
+                         | _ -> false
+                       in
+                       if is_doc && matches_frame
+                       then (
+                         (match assoc_find pf "redirectResponse" with
+                          | Some (`Assoc rr) ->
+                            (match string_field rr "url" with
+                             | Some prev -> redirect_chain_rev := prev :: !redirect_chain_rev
+                             | None -> ())
+                          | _ -> ());
+                         Option.iter (string_field pf "requestId") ~f:(fun rid ->
+                           main_request_id := Some rid))
+                     | "Network.responseReceived", `Assoc pf ->
+                       let is_doc =
+                         Option.equal String.equal (string_field pf "type") (Some "Document")
+                       in
+                       let matches_frame =
+                         match !main_frame_id, string_field pf "frameId" with
+                         | None, Some _ -> is_doc
+                         | Some mf, Some f -> String.equal mf f
+                         | _ -> false
+                       in
+                       if is_doc && matches_frame
+                       then (
+                         Option.iter (string_field pf "requestId") ~f:(fun rid ->
+                           main_request_id := Some rid);
+                         match assoc_find pf "response" with
+                         | Some (`Assoc rf) ->
+                           Option.iter (int_field rf "status") ~f:(fun s -> main_status := s);
+                           Option.iter (string_field rf "url") ~f:(fun u -> main_final_url := u);
+                           Option.iter (string_field rf "mimeType") ~f:(fun m ->
+                             main_content_type := m)
+                         | _ -> ())
+                     | ("Network.loadingFinished" | "Network.loadingFailed"), `Assoc pf ->
+                       Option.iter (string_field pf "requestId") ~f:(Hash_set.remove inflight)
+                     | _ -> ()
+                   in
+                   listener_id_ref :=
+                     Some (Ixprobe_cdp.Client.add_listener ~session_id:sid cdp ~f:on_event);
+                   let%bind () =
+                     if public_only || block_media || max_requests > 0
+                     then (
+                       let%map _ =
+                         call_tab
+                           ~method_:"Fetch.enable"
+                           ~params:
+                             (`Assoc
+                               [ "patterns", `List [ `Assoc [ "urlPattern", `String "*" ] ] ])
+                           ()
+                       in
+                       ())
+                     else return ()
+                   in
+                   match%bind
+                     call_tab
+                       ~timeout:(Time_float.Span.of_sec 45.)
+                       ~method_:"Page.navigate"
+                       ~params:(`Assoc [ "url", `String url ])
+                       ()
+                   with
+                   | Error (d, c, m) -> err d c m
+                   | Ok (`Assoc nf) ->
+                     (match string_field nf "errorText" with
+                      | Some et when not (String.is_empty et) ->
+                        err Ixprobe_core.Error_domain.Target "NAVIGATION_FAILED" et
+                      | _ ->
+                        Option.iter (string_field nf "frameId") ~f:(fun fid ->
+                          main_frame_id := Some fid);
+                        let eval_tab expr =
+                          match%map
+                            call_tab
+                              ~timeout:(Time_float.Span.of_sec 15.)
+                              ~method_:"Runtime.evaluate"
+                              ~params:
+                                (`Assoc
+                                  [ "expression", `String expr
+                                  ; "returnByValue", `Bool true
+                                  ; "awaitPromise", `Bool false
+                                  ])
+                              ()
+                          with
+                          | Ok (`Assoc fields) ->
+                            (match assoc_find fields "result" with
+                             | Some (`Assoc rf) -> assoc_find rf "value"
+                             | _ -> None)
+                          | _ -> None
+                        in
+                        let%bind () = Clock.after (Time_float.Span.of_ms 200.) in
+                        let deadline =
+                          Time_float.add
+                            (Time_float.now ())
+                            (Time_float.Span.of_ms (Float.of_int (max 500 wait_ms)))
+                        in
+                        let rec wait_settle quiet =
+                          if Time_float.( >= ) (Time_float.now ()) deadline
+                          then return ()
+                          else (
+                            let%bind ready =
+                              match%map eval_tab "document.readyState" with
+                              | Some (`String "complete") -> true
+                              | _ -> false
+                            in
+                            if ready && Hash_set.is_empty inflight
+                            then
+                              if quiet >= 2
+                              then return ()
+                              else (
+                                let%bind () = Clock.after (Time_float.Span.of_ms 150.) in
+                                wait_settle (quiet + 1))
+                            else (
+                              let%bind () = Clock.after (Time_float.Span.of_ms 150.) in
+                              wait_settle 0))
+                        in
+                        let%bind () = wait_settle 0 in
+                        let%bind live_url =
+                          match%map eval_tab "location.href" with
+                          | Some (`String u) when not (String.is_empty u) -> u
+                          | _ -> !main_final_url
+                        in
+                        let%bind dom_html =
+                          match%map
+                            eval_tab
+                              "document.documentElement ? document.documentElement.outerHTML : ''"
+                          with
+                          | Some (`String s) -> s
+                          | _ -> ""
+                        in
+                        let%bind visible_text =
+                          match%map
+                            eval_tab
+                              "(document.body && document.body.innerText) ? document.body.innerText : ''"
+                          with
+                          | Some (`String s) -> s
+                          | _ -> ""
+                        in
+                        if String.length dom_html > max_artifact_bytes
+                        then
+                          err
+                            Ixprobe_core.Error_domain.Target
+                            "ARTIFACT_TOO_LARGE"
+                            (sprintf
+                               "Rendered DOM exceeds max_artifact_bytes (%d)."
+                               max_artifact_bytes)
+                        else (
+                          let%bind raw_bytes_written =
+                            match raw_response_path, !main_request_id with
+                            | Some rpath, Some req_id ->
+                              (match%map
+                                 call_tab
+                                   ~timeout:(Time_float.Span.of_sec 10.)
+                                   ~method_:"Network.getResponseBody"
+                                   ~params:(`Assoc [ "requestId", `String req_id ])
+                                   ()
+                               with
+                               | Ok (`Assoc bf) ->
+                                 (match string_field bf "body" with
+                                  | Some body ->
+                                    let decoded =
+                                      if Option.value (bool_field bf "base64Encoded") ~default:false
+                                      then
+                                        Ixprobe_core.Base64.decode body
+                                        |> Result.ok
+                                        |> Option.value ~default:""
+                                      else body
+                                    in
+                                    if (not (String.is_empty decoded))
+                                       && String.length decoded <= max_artifact_bytes
+                                    then (
+                                      Core_unix.mkdir_p ~perm:0o700 (Filename.dirname rpath);
+                                      Out_channel.write_all rpath ~data:decoded;
+                                      true)
+                                    else false
+                                  | None -> false)
+                               | _ -> false)
+                            | _ -> Deferred.return false
+                          in
+                          Core_unix.mkdir_p ~perm:0o700 (Filename.dirname rendered_dom_path);
+                          Out_channel.write_all rendered_dom_path ~data:dom_html;
+                          let visible_chars =
+                            visible_text
+                            |> String.split_on_chars ~on:[ ' '; '\t'; '\n'; '\r' ]
+                            |> List.filter ~f:(Fn.non String.is_empty)
+                            |> String.concat ~sep:" "
+                            |> String.length
+                          in
+                          let classification =
+                            Ixprobe_core.Page_classifier.classify
+                              ~status:!main_status
+                              visible_text
+                          in
+                          let redirects = List.rev !redirect_chain_rev in
+                          let metadata_json =
+                            `Assoc
+                              [ "profile", `String (if public_only then "ixprobe-public-web-v1" else "ixprobe-web-v1")
+                              ; "url", `String url
+                              ; "final_url", `String live_url
+                              ; "status", `Int !main_status
+                              ; "content_type", `String !main_content_type
+                              ; "redirect_chain", `List (List.map redirects ~f:(fun u -> `String u))
+                              ; "request_count", `Int !request_count
+                              ; "visible_text_characters", `Int visible_chars
+                              ; "classification", `String classification
+                              ; "ixprobe_version", `String version_string
+                              ; "chromium_version", `String chromium_version
+                              ; "wait_profile", `String "load+network-quiet-v1"
+                              ; "headed", `Bool headed
+                              ; ( "session"
+                                , Option.value_map session_name ~default:`Null ~f:(fun s ->
+                                    `String s) )
+                              ; "public_only", `Bool public_only
+                              ]
+                          in
+                          Core_unix.mkdir_p ~perm:0o700 (Filename.dirname metadata_path);
+                          Out_channel.write_all
+                            metadata_path
+                            ~data:(Yojson.Safe.pretty_to_string metadata_json ^ "\n");
+                          let next =
+                            match classification, headed, session_name with
+                            | "login-wall", _, Some s ->
+                              Some
+                                (sprintf
+                                   "ixprobe handoff --session %s --url %S --reason \"Sign in required\""
+                                   s
+                                   live_url)
+                            | "login-wall", _, None ->
+                              Some
+                                (sprintf
+                                   "ixprobe handoff --session auth --url %S --reason \"Sign in required\""
+                                   live_url)
+                            | "bot-challenge", false, _ ->
+                              Some "Retry with --headed (and optionally --session <slug>)."
+                            | _ -> None
+                          in
+                          Deferred.return
+                            (Ixprobe_core.Envelope.success
+                               ?next
+                               ~result:
+                                 (`Assoc
+                                   [ "url", `String url
+                                   ; "final_url", `String live_url
+                                   ; "status", `Int !main_status
+                                   ; "content_type", `String !main_content_type
+                                   ; "classification", `String classification
+                                   ; "visible_text_characters", `Int visible_chars
+                                   ; "request_count", `Int !request_count
+                                   ; "headed", `Bool headed
+                                   ; ( "session"
+                                     , Option.value_map session_name ~default:`Null ~f:(fun s ->
+                                         `String s) )
+                                   ; "rendered_dom", `String rendered_dom_path
+                                   ; "rendered_dom_bytes", `Int (String.length dom_html)
+                                   ; ( "raw_response"
+                                     , if raw_bytes_written
+                                       then
+                                         Option.value_map
+                                           raw_response_path
+                                           ~default:`Null
+                                           ~f:(fun p -> `String p)
+                                       else `Null )
+                                   ; "metadata", `String metadata_path
+                                   ])
+                               ())))
+                   | Ok _ ->
+                     err
+                       Ixprobe_core.Error_domain.Protocol
+                       "CDP_PROTOCOL_ERROR"
+                       "Unexpected Page.navigate response.")
+              | Ok _ ->
+                err
+                  Ixprobe_core.Error_domain.Protocol
+                  "CDP_PROTOCOL_ERROR"
+                  "Unexpected Target.attachToTarget response."))
+        | Ok _ ->
+          err
+            Ixprobe_core.Error_domain.Protocol
+            "CDP_PROTOCOL_ERROR"
+            "Unexpected Target.createTarget response.")
+;;
+
+let render_ephemeral_browser
+      ?cdp_endpoint
+      ?browser_bin
+      ~url
+      ~rendered_dom_path
+      ~raw_response_path
+      ~metadata_path
+      ~headed
+      ~public_only
+      ~block_media
+      ~max_requests
+      ~max_artifact_bytes
+      ~wait_ms
+      ()
+  =
+  let err ?next domain code message =
+    Deferred.return (Ixprobe_core.Envelope.failure ?next ~domain ~code ~message ())
+  in
+  let events = Ixprobe_cdp.Events.create () in
+  match cdp_endpoint with
+  | Some endpoint ->
+    (match%bind Ixprobe_cdp.discover_ws_url endpoint with
+     | Error e ->
+       err Ixprobe_core.Error_domain.Environment "CDP_CONNECT_FAILED" (Error.to_string_hum e)
+     | Ok ws_url ->
+       (match%bind Ixprobe_cdp.Client.connect ~ws_url ~events with
+        | Error e ->
+          err Ixprobe_core.Error_domain.Environment "CDP_CONNECT_FAILED" (Error.to_string_hum e)
+        | Ok client ->
+          Monitor.protect
+            ~finally:(fun () -> Ixprobe_cdp.Client.close client)
+            (fun () ->
+              render_on_cdp
+                client
+                ~ephemeral_context:true
+                ~headed
+                ~session_name:None
+                ~url
+                ~rendered_dom_path
+                ~raw_response_path
+                ~metadata_path
+                ~public_only
+                ~block_media
+                ~max_requests
+                ~max_artifact_bytes
+                ~wait_ms)))
+  | None ->
+    (match Ixprobe_cdp.Browser_binary.resolve ?explicit:browser_bin () with
+     | Error msg -> err Ixprobe_core.Error_domain.Environment "BROWSER_NOT_FOUND" msg
+     | Ok binary ->
+       let ts =
+         Time_ns.now ()
+         |> Time_ns.to_int63_ns_since_epoch
+         |> Int63.to_int64
+         |> Int64.to_string
+       in
+       let tmp_profile =
+         Filename.concat
+           (Paths.sessions_root ())
+           (sprintf "ephemeral-render-%d-%s" (Core_unix.getpid () |> Pid.to_int) ts)
+       in
+       Monitor.protect
+         ~finally:(fun () ->
+           safe_remove_tree tmp_profile;
+           return ())
+         (fun () ->
+           let vp : Ixprobe_core.Viewport.t = { width = 1440; height = 900 } in
+           match%bind
+             Ixprobe_cdp.Process_browser.launch
+               ~binary
+               ~profile_dir:tmp_profile
+               ~headed
+               ~viewport:vp
+               ()
+           with
+           | Error e ->
+             let msg = Error.to_string_hum e in
+             let next =
+               if String.is_substring msg ~substring:"sandbox_extension_issue_file_to_process"
+                  || String.is_substring msg ~substring:"Operation not permitted"
+                  || String.is_substring msg ~substring:"Permission denied"
+               then
+                 Some
+                   "Chrome cannot launch inside a sandbox. Ask the user to start \
+                    the host daemon outside the sandbox with `ixprobe serve`, then retry."
+               else None
+             in
+             err ?next Ixprobe_core.Error_domain.Environment "BROWSER_LAUNCH_FAILED" msg
+           | Ok proc ->
+             let ws_url = Ixprobe_cdp.Process_browser.ws_url proc in
+             (match%bind Ixprobe_cdp.Client.connect ~ws_url ~events with
+              | Error e ->
+                let%bind () = Ixprobe_cdp.Process_browser.stop proc in
+                err
+                  Ixprobe_core.Error_domain.Environment
+                  "CDP_CONNECT_FAILED"
+                  (Error.to_string_hum e)
+              | Ok client ->
+                Monitor.protect
+                  ~finally:(fun () -> Ixprobe_cdp.Process_browser.stop ~cdp:client proc)
+                  (fun () ->
+                    render_on_cdp
+                      client
+                      ~ephemeral_context:true
+                      ~headed
+                      ~session_name:None
+                      ~url
+                      ~rendered_dom_path
+                      ~raw_response_path
+                      ~metadata_path
+                      ~public_only
+                      ~block_media
+                      ~max_requests
+                      ~max_artifact_bytes
+                      ~wait_ms))))
+;;
+
+
 let handle_request st (req : Ixprobe_protocol.Request.t) =
   st.last_activity <- Time_float.now ();
   let slug_s = Ixprobe_core.Slug.to_string st.config.slug in
@@ -1592,6 +2284,53 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                Ixprobe_core.Error_domain.Protocol
                "CDP_PROTOCOL_ERROR"
                "Unexpected Page.captureScreenshot response.")))
+  | Render
+      { url
+      ; rendered_dom_path
+      ; raw_response_path
+      ; metadata_path
+      ; headed
+      ; public_only
+      ; block_media
+      ; max_requests
+      ; max_artifact_bytes
+      ; wait_ms
+      ; session_opts = _
+      } ->
+    let%bind () =
+      match st.browser with
+      | Some (Managed _) when headed && not st.headed ->
+        let%map () = stop_browser st in
+        st.headed <- true
+      | None when headed ->
+        st.headed <- true;
+        return ()
+      | _ -> return ()
+    in
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       (match st.cdp with
+        | None ->
+          err
+            Ixprobe_core.Error_domain.Environment
+            "BROWSER_NOT_CONNECTED"
+            "No active browser connection."
+        | Some cdp ->
+          render_on_cdp
+            cdp
+            ~ephemeral_context:false
+            ~headed:st.headed
+            ~session_name:(Some slug_s)
+            ~url
+            ~rendered_dom_path
+            ~raw_response_path
+            ~metadata_path
+            ~public_only
+            ~block_media
+            ~max_requests
+            ~max_artifact_bytes
+            ~wait_ms))
   | Close { shutdown } ->
     let%bind () = stop_browser st in
     (match st.config.profile_mode with
@@ -1850,6 +2589,48 @@ let run_host_daemon (hcfg : Host_config.t) =
                  ~result:(`Assoc [ "host", `Bool true; "stopped", `Bool true ])
                  ()
              , true )
+         | Ok
+             ( None
+             , Render
+                 { url
+                 ; rendered_dom_path
+                 ; raw_response_path
+                 ; metadata_path
+                 ; headed
+                 ; public_only
+                 ; block_media
+                 ; max_requests
+                 ; max_artifact_bytes
+                 ; wait_ms
+                 ; session_opts
+                 } ) ->
+           let cdp_endpoint =
+             Option.first_some
+               (Option.bind session_opts ~f:(fun o -> o.cdp_endpoint))
+               hcfg.cdp_endpoint
+           in
+           let browser_bin =
+             Option.first_some
+               (Option.bind session_opts ~f:(fun o -> o.browser_bin))
+               hcfg.browser_bin
+           in
+           let%map resp =
+             render_ephemeral_browser
+               ?cdp_endpoint
+               ?browser_bin
+               ~url
+               ~rendered_dom_path
+               ~raw_response_path
+               ~metadata_path
+               ~headed
+               ~public_only
+               ~block_media
+               ~max_requests
+               ~max_artifact_bytes
+               ~wait_ms
+               ()
+           in
+           resp, false
          | Ok (session_opt, req) ->
            let raw_slug = Option.value session_opt ~default:"default" in
            (match Ixprobe_core.Slug.of_string raw_slug with
@@ -1888,6 +2669,14 @@ let run_host_daemon (hcfg : Host_config.t) =
                | None, Handoff { session_opts; _ } ->
                  let st, seq =
                    create_session_entry ~slug ~headed:(Some true) ?session_opts ()
+                 in
+                 let%map resp =
+                   Throttle.enqueue seq (fun () -> handle_request st req)
+                 in
+                 resp, false
+               | None, Render { headed; session_opts; _ } ->
+                 let st, seq =
+                   create_session_entry ~slug ~headed:(Some headed) ?session_opts ()
                  in
                  let%map resp =
                    Throttle.enqueue seq (fun () -> handle_request st req)
