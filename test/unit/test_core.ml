@@ -119,6 +119,14 @@ let%expect_test "Protocol request JSON roundtrip" =
         }
     ; Resume { headless = true }
     ; Click { target = "e2" }
+    ; Upload { target = "#file-input"; files = [ "/tmp/a.txt"; "/tmp/b.txt" ] }
+    ; Downloads
+        { since_last = true
+        ; wait = true
+        ; timeout_ms = 5000
+        ; limit = 20
+        ; out_path = Some "/tmp/out.csv"
+        }
     ; Screenshot
         { out_path = None
         ; full_page = true
@@ -137,6 +145,8 @@ let%expect_test "Protocol request JSON roundtrip" =
     | Ok _ -> print_endline "bad-session"
     | Error e -> printf "err: %s\n" e);
   [%expect {|
+    ok
+    ok
     ok
     ok
     ok
@@ -203,4 +213,23 @@ let%expect_test "Page_classifier classifies status codes and page gates" =
     paywall
     empty
     content |}]
+;;
+
+let%expect_test "Filename_util sanitizes and suffixes download filenames safely" =
+  let s = Ixprobe_core.Filename_util.sanitize ~fallback:"dl-1" in
+  printf "%s\n" (s "../../etc/passwd");
+  printf "%s\n" (s "C:\\temp\\report 2026.csv");
+  printf "%s\n" (s "...hidden.txt");
+  printf "%s\n" (s "..");
+  printf "%s\n" (Ixprobe_core.Filename_util.with_suffix "report.csv" ~n:1);
+  printf "%s\n" (Ixprobe_core.Filename_util.with_suffix "report.csv" ~n:2);
+  printf "%s\n" (Ixprobe_core.Filename_util.with_suffix "README" ~n:3);
+  [%expect {|
+    passwd
+    report 2026.csv
+    hidden.txt
+    dl-1
+    report.csv
+    report-2.csv
+    README-3 |}]
 ;;

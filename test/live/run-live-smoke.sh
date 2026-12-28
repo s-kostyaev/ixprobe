@@ -15,6 +15,8 @@ cleanup() {
   "$BIN" close --session live-bug >/dev/null 2>&1 || true
   "$BIN" close --session live-auth >/dev/null 2>&1 || true
   "$BIN" close --session live-ephem >/dev/null 2>&1 || true
+  "$BIN" close --session live-files >/dev/null 2>&1 || true
+  "$BIN" serve --stop >/dev/null 2>&1 || true
   [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null || true
   rm -rf "$TMP"
 }
@@ -68,6 +70,28 @@ AUTH_HTML = """<!doctype html>
 </body>
 </html>"""
 
+FILES_HTML = """<!doctype html>
+<html>
+<head><title>Files Fixture</title></head>
+<body>
+  <input id="single-file" type="file" />
+  <input id="multi-file" type="file" multiple />
+  <div id="upload-result">NONE</div>
+  <a id="dl-link" href="/download/hello.txt" download="hello.txt">Download report</a>
+  <script>
+    async function showFiles(input) {
+      const parts = [];
+      for (const f of input.files) {
+        parts.push(f.name + ":" + (await f.text()).trim());
+      }
+      document.getElementById("upload-result").textContent = parts.join("|");
+    }
+    document.getElementById("single-file").addEventListener("change", (e) => showFiles(e.target));
+    document.getElementById("multi-file").addEventListener("change", (e) => showFiles(e.target));
+  </script>
+</body>
+</html>"""
+
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
@@ -84,6 +108,21 @@ class H(http.server.BaseHTTPRequestHandler):
             b = AUTH_HTML.replace("__STATUS__", status).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        elif self.path == "/files":
+            b = FILES_HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        elif self.path == "/download/hello.txt":
+            b = b"ixprobe-downloaded-content\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="hello.txt"')
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             self.wfile.write(b)
@@ -177,5 +216,40 @@ printf '%s\n' "$headed_json" | jq -e '.ok == true and .result.mode == "headed"' 
 back_headless_json=$("$BIN" open "$BASE/auth" --session live-auth --headless)
 printf '%s\n' "$back_headless_json" | jq -e '.ok == true and .result.mode == "headless"' >/dev/null
 echo "   handoff/guard/headless-resume/mode-switch all passed!"
+
+echo "7. Verify live file upload (single & multi), file download, and rapid serve --stop && serve restart..."
+printf 'alpha-body\n' > "$TMP/alpha.txt"
+printf 'beta-body\n' > "$TMP/beta.txt"
+"$BIN" open "$BASE/files" --session live-files >/dev/null
+up_single=$("$BIN" upload "#single-file" "$TMP/alpha.txt" --session live-files)
+printf '%s\n' "$up_single" | jq -e '.ok == true and .result.action == "upload" and .result.count == 1' >/dev/null
+up_text=$("$BIN" eval 'document.getElementById("upload-result").textContent' --session live-files | jq -r '.result.value')
+[ "$up_text" = "alpha.txt:alpha-body" ] || { echo "Expected alpha.txt:alpha-body, got $up_text" >&2; exit 1; }
+
+up_multi=$("$BIN" upload "#multi-file" "$TMP/alpha.txt" "$TMP/beta.txt" --session live-files)
+printf '%s\n' "$up_multi" | jq -e '.ok == true and .result.count == 2' >/dev/null
+up_multi_text=$("$BIN" eval 'document.getElementById("upload-result").textContent' --session live-files | jq -r '.result.value')
+[ "$up_multi_text" = "alpha.txt:alpha-body|beta.txt:beta-body" ] || { echo "Expected multi upload text, got $up_multi_text" >&2; exit 1; }
+
+dl_click=$("$BIN" click "#dl-link" --session live-files)
+printf '%s\n' "$dl_click" | jq -e '.ok == true' >/dev/null
+dl_json=$("$BIN" downloads --session live-files --wait --out "$TMP/copied-hello.txt")
+printf '%s\n' "$dl_json" | jq -e '
+  .ok == true
+  and .result.returned >= 1
+  and .result.entries[-1].state == "completed"
+  and .result.entries[-1].filename == "hello.txt"
+  and (.result.saved_to | endswith("copied-hello.txt"))
+' >/dev/null
+dl_body=$(cat "$TMP/copied-hello.txt")
+[ "$dl_body" = "ixprobe-downloaded-content" ] || { echo "Unexpected download body: $dl_body" >&2; exit 1; }
+
+"$BIN" serve >/dev/null
+"$BIN" render "$BASE/files" --rendered-dom "$TMP/r.html" --metadata "$TMP/m.json" >/dev/null
+"$BIN" serve --stop >/dev/null
+"$BIN" serve >/dev/null
+"$BIN" serve --status | jq -e '.ok == true and .result.host == true' >/dev/null
+"$BIN" serve --stop >/dev/null
+echo "   upload, download, and rapid serve --stop && serve restart all passed!"
 
 echo "ALL LIVE CHROME SMOKE TESTS PASSED!"

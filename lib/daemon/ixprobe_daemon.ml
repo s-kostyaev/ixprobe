@@ -51,6 +51,7 @@ module Paths = struct
   let lock_path ~slug = Filename.concat (session_dir ~slug) "lifecycle.lock"
   let log_path ~slug = Filename.concat (session_dir ~slug) "daemon.log"
   let artifacts_dir ~slug = Filename.concat (session_dir ~slug) "artifacts"
+  let downloads_dir ~slug = Filename.concat (session_dir ~slug) "downloads"
 
   let persistent_profile_dir ~slug =
     Filename.concat (Filename.concat (state_root ()) "profiles") (Ixprobe_core.Slug.to_string slug)
@@ -329,6 +330,24 @@ let attach_target_on_client st cdp ~ws_url =
       | Ok () -> ()
       | Error _ -> ()
     in
+    let%bind () =
+      let dl_dir = Paths.downloads_dir ~slug:st.config.slug in
+      (match Or_error.try_with (fun () -> Core_unix.mkdir_p ~perm:0o700 dl_dir) with
+       | Error _ -> return ()
+       | Ok () ->
+         Ixprobe_cdp.Events.set_downloads_dir st.events dl_dir;
+         let dl_params =
+           `Assoc
+             [ "behavior", `String "allowAndName"
+             ; "downloadPath", `String dl_dir
+             ; "eventsEnabled", `Bool true
+             ]
+         in
+         let%map _ =
+           Ixprobe_cdp.Client.call cdp ~method_:"Browser.setDownloadBehavior" ~params:dl_params
+         in
+         ())
+    in
     let%map _ = apply_viewport st st.viewport in
     Ok ()
 ;;
@@ -438,12 +457,13 @@ let settle_page ?(max_wait_ms = 4000) st =
     then return ()
     else (
       let inflight = Ixprobe_cdp.Events.inflight_count st.events in
+      let dl_in_progress = Ixprobe_cdp.Events.in_progress_downloads_count st.events in
       let%bind ready =
         match%map eval_value ~await_promise:false st "document.readyState" with
         | Ok (`String "complete") -> true
         | _ -> false
       in
-      if inflight = 0 && ready
+      if inflight = 0 && dl_in_progress = 0 && ready
       then
         if quiet_ticks >= 1
         then return ()
@@ -707,6 +727,7 @@ let parse_chrome_major version =
 ;;
 
 let render_on_cdp
+      ?(restore_downloads_dir = None)
       cdp
       ~ephemeral_context
       ~headed
@@ -770,17 +791,35 @@ let render_on_cdp
             ()
           | None -> return ()
         in
-        match !browser_context_id_ref with
-        | Some cid ->
+        let%bind () =
+          match !browser_context_id_ref with
+          | Some cid ->
+            let%map _ =
+              Ixprobe_cdp.Client.call
+                ~timeout:(Time_float.Span.of_sec 3.)
+                cdp
+                ~method_:"Target.disposeBrowserContext"
+                ~params:(`Assoc [ "browserContextId", `String cid ])
+            in
+            ()
+          | None -> return ()
+        in
+        match restore_downloads_dir with
+        | Some dir when not ephemeral_context ->
           let%map _ =
             Ixprobe_cdp.Client.call
               ~timeout:(Time_float.Span.of_sec 3.)
               cdp
-              ~method_:"Target.disposeBrowserContext"
-              ~params:(`Assoc [ "browserContextId", `String cid ])
+              ~method_:"Browser.setDownloadBehavior"
+              ~params:
+                (`Assoc
+                  [ "behavior", `String "allowAndName"
+                  ; "downloadPath", `String dir
+                  ; "eventsEnabled", `Bool true
+                  ])
           in
           ()
-        | None -> return ())
+        | _ -> return ())
       (fun () ->
         let%bind () =
           if not ephemeral_context
@@ -1949,6 +1988,78 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                ~since_seq
                ~extra:[ "target", `String target ]
                ())))
+  | Upload { target; files } ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       let prev_url = Ixprobe_cdp.Events.current_url st.events in
+       let since_seq = Ixprobe_cdp.Events.seq st.events in
+       (match%bind resolve_target_object_id st target with
+        | Error (d, c, m) ->
+          let next =
+            if is_ref_token target
+            then Some (sprintf "ixprobe snapshot --session %s" slug_s)
+            else None
+          in
+          err ?next d c m
+        | Ok (object_id, backend_node_id) ->
+          let check_fn =
+            {|function() {
+              const isFile = this && this.tagName === "INPUT" && (this.type || "").toLowerCase() === "file";
+              return { is_file: !!isFile, multiple: !!(isFile && this.multiple) };
+            }|}
+          in
+          (match%bind call_function_on ~object_id st check_fn with
+           | Error (d, c, m) -> err d c m
+           | Ok (`Assoc cf) ->
+             let is_file = bool_field cf "is_file" |> Option.value ~default:false in
+             let multiple = bool_field cf "multiple" |> Option.value ~default:false in
+             if not is_file
+             then
+               err
+                 Ixprobe_core.Error_domain.Contract
+                 "NOT_A_FILE_INPUT"
+                 (sprintf "Target %S is not an <input type=\"file\"> element." target)
+             else if List.length files > 1 && not multiple
+             then
+               err
+                 Ixprobe_core.Error_domain.Contract
+                 "MULTIPLE_FILES_NOT_SUPPORTED"
+                 (sprintf
+                    "Target %S does not allow multiple files (missing `multiple` attribute)."
+                    target)
+             else (
+               let id_field =
+                 match backend_node_id with
+                 | Some bid -> "backendNodeId", `Int bid
+                 | None -> "objectId", `String object_id
+               in
+               let params =
+                 `Assoc
+                   [ "files", `List (List.map files ~f:(fun f -> `String f))
+                   ; id_field
+                   ]
+               in
+               match%bind page_call st ~method_:"DOM.setFileInputFiles" ~params with
+               | Error (d, c, m) -> err d c m
+               | Ok _ ->
+                 let%bind () = settle_page st in
+                 action_envelope
+                   st
+                   ~action:"upload"
+                   ~prev_url
+                   ~since_seq
+                   ~extra:
+                     [ "target", `String target
+                     ; "files", `List (List.map files ~f:(fun f -> `String f))
+                     ; "count", `Int (List.length files)
+                     ]
+                   ())
+           | Ok _ ->
+             err
+               Ixprobe_core.Error_domain.Protocol
+               "CDP_PROTOCOL_ERROR"
+               "Unexpected file input inspection response.")))
   | Press { key; target } ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m
@@ -2124,6 +2235,114 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
              ; "entries", `List items
              ])
          ())
+  | Downloads { since_last; wait; timeout_ms; limit; out_path } ->
+    let limit = Int.clamp_exn limit ~min:1 ~max:200 in
+    let timeout_ms = Int.clamp_exn timeout_ms ~min:100 ~max:120000 in
+    let%bind () =
+      if not wait
+      then return ()
+      else (
+        let min_seq =
+          if since_last then Ixprobe_cdp.Events.last_downloads_seq st.events else 0
+        in
+        let deadline =
+          Time_float.add
+            (Time_float.now ())
+            (Time_float.Span.of_ms (Float.of_int timeout_ms))
+        in
+        let rec wait_loop () =
+          let in_prog = Ixprobe_cdp.Events.in_progress_downloads_count st.events in
+          let has_any = Ixprobe_cdp.Events.has_downloads_since st.events ~min_seq in
+          if in_prog = 0 && has_any
+          then return ()
+          else (
+            let rem = Time_float.diff deadline (Time_float.now ()) in
+            if Time_float.Span.( <= ) rem Time_float.Span.zero
+            then return ()
+            else (
+              match%bind Ixprobe_cdp.Events.wait_download_change st.events ~timeout:rem with
+              | `Timeout -> return ()
+              | `Changed -> wait_loop ()))
+        in
+        wait_loop ())
+    in
+    let total, items, latest_completed =
+      Ixprobe_cdp.Events.downloads_list st.events ~since_last ~limit
+    in
+    let copy_file ~src ~dst =
+      Or_error.try_with (fun () ->
+        let final_dst =
+          match
+            try Some (Core_unix.stat dst) with
+            | Core_unix.Unix_error (Core_unix.ENOENT, _, _) -> None
+          with
+          | Some st_info when Poly.equal st_info.st_kind Core_unix.S_DIR ->
+            Filename.concat dst (Filename.basename src)
+          | _ -> dst
+        in
+        Core_unix.mkdir_p ~perm:0o700 (Filename.dirname final_dst);
+        let buf = Bytes.create 65536 in
+        In_channel.with_file ~binary:true src ~f:(fun ic ->
+          Out_channel.with_file ~binary:true final_dst ~f:(fun oc ->
+            let rec pump () =
+              let n = In_channel.input ic ~buf ~pos:0 ~len:(Bytes.length buf) in
+              if n > 0
+              then (
+                Out_channel.output oc ~buf ~pos:0 ~len:n;
+                pump ())
+            in
+            pump ()));
+        final_dst)
+    in
+    let dl_dir =
+      Ixprobe_cdp.Events.downloads_dir st.events
+      |> Option.value ~default:(Paths.downloads_dir ~slug:st.config.slug)
+    in
+    (match out_path with
+     | None ->
+       Deferred.return
+         (Ixprobe_core.Envelope.success
+            ~result:
+              (`Assoc
+                [ "downloads_dir", `String dl_dir
+                ; "total", `Int total
+                ; "returned", `Int (List.length items)
+                ; "entries", `List items
+                ])
+            ())
+     | Some dest ->
+       (match latest_completed with
+        | None ->
+          err
+            Ixprobe_core.Error_domain.Target
+            "NO_COMPLETED_DOWNLOAD"
+            "No completed download matched the query to save."
+        | Some entry ->
+          (match entry.path with
+           | None ->
+             err
+               Ixprobe_core.Error_domain.Target
+               "DOWNLOAD_FILE_MISSING"
+               "Completed download has no local file path."
+           | Some src ->
+             (match copy_file ~src ~dst:dest with
+              | Error e ->
+                err
+                  Ixprobe_core.Error_domain.Environment
+                  "DOWNLOAD_COPY_FAILED"
+                  (sprintf "Failed to copy %s to %s: %s" src dest (Error.to_string_hum e))
+              | Ok saved_to ->
+                Deferred.return
+                  (Ixprobe_core.Envelope.success
+                     ~result:
+                       (`Assoc
+                         [ "downloads_dir", `String dl_dir
+                         ; "saved_to", `String saved_to
+                         ; "total", `Int total
+                         ; "returned", `Int (List.length items)
+                         ; "entries", `List items
+                         ])
+                     ())))))
   | Screenshot { out_path; full_page; selector; annotate } ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m
@@ -2322,6 +2541,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
             ~ephemeral_context:false
             ~headed:st.headed
             ~session_name:(Some slug_s)
+            ~restore_downloads_dir:(Ixprobe_cdp.Events.downloads_dir st.events)
             ~url
             ~rendered_dom_path
             ~raw_response_path
@@ -2373,31 +2593,113 @@ let make_state (config : Config.t) =
   }
 ;;
 
-let run_daemon (config : Config.t) =
-  let sdir = Paths.session_dir ~slug:config.slug in
-  Core_unix.mkdir_p ~perm:0o700 sdir;
+let send_request_to_socket ~sock_path ?session ?(timeout = Time_float.Span.of_sec 60.) req =
+  let where = Tcp.Where_to_connect.of_file sock_path in
+  match%map
+    Clock.with_timeout
+      timeout
+      (Monitor.try_with_or_error (fun () ->
+         Tcp.with_connection where (fun _sock reader writer ->
+           Writer.write_line
+             writer
+             (Yojson.Safe.to_string (Ixprobe_protocol.Request.to_yojson ?session req));
+           let%bind () = Writer.flushed writer in
+           match%map Reader.read_line reader with
+           | `Eof -> failwith "Daemon closed connection before replying."
+           | `Ok line -> line)))
+  with
+  | `Timeout -> Error `Timeout
+  | `Result (Error err) -> Error (`Connect (Error.to_string_hum err))
+  | `Result (Ok line) -> Ok line
+;;
+
+let send_request ~slug ?timeout req =
+  send_request_to_socket ~sock_path:(Paths.socket_path ~slug) ?timeout req
+;;
+
+let send_host_request ?session ?timeout req =
+  send_request_to_socket ~sock_path:(Paths.host_socket_path ()) ?session ?timeout req
+;;
+
+let wait_lock_free ~lock_path ?(timeout_ms = 10000) () =
+  let deadline =
+    Time_float.add (Time_float.now ()) (Time_float.Span.of_ms (Float.of_int timeout_ms))
+  in
+  let rec loop () =
+    let is_free =
+      try
+        let fd =
+          Core_unix.openfile lock_path ~mode:[ O_RDWR; O_CLOEXEC ] ~perm:0o600
+        in
+        let acquired =
+          try Core_unix.flock fd Core_unix.Flock_command.lock_exclusive with
+          | _ -> false
+        in
+        Core_unix.close fd;
+        acquired
+      with
+      | Core_unix.Unix_error (Core_unix.ENOENT, _, _) -> true
+      | _ -> true
+    in
+    if is_free || Time_float.( >= ) (Time_float.now ()) deadline
+    then return ()
+    else (
+      let%bind () = Clock.after (Time_float.Span.of_ms 25.) in
+      loop ())
+  in
+  loop ()
+;;
+
+let acquire_lock_with_retry ~lock_path ~sock_path =
   let lock_fd =
     Core_unix.openfile
-      (Paths.lock_path ~slug:config.slug)
+      lock_path
       ~mode:[ O_RDWR; O_CREAT; O_CLOEXEC ]
       ~perm:0o600
   in
-  let locked =
-    try Core_unix.flock lock_fd Core_unix.Flock_command.lock_exclusive with
-    | _ -> false
+  let rec loop attempts =
+    let locked =
+      try Core_unix.flock lock_fd Core_unix.Flock_command.lock_exclusive with
+      | _ -> false
+    in
+    if locked
+    then Deferred.return (Some lock_fd)
+    else if attempts <= 0
+    then (
+      Core_unix.close lock_fd;
+      Deferred.return None)
+    else (
+      match%bind
+        send_request_to_socket
+          ~sock_path
+          ~timeout:(Time_float.Span.of_ms 200.)
+          Ixprobe_protocol.Request.Ping
+      with
+      | Ok _ ->
+        Core_unix.close lock_fd;
+        Deferred.return None
+      | Error _ ->
+        let%bind () = Clock.after (Time_float.Span.of_ms 50.) in
+        loop (attempts - 1))
   in
-  if not locked
-  then (
-    Core_unix.close lock_fd;
-    Shutdown.exit 0)
-  else (
+  loop 40
+;;
+
+let run_daemon (config : Config.t) =
+  let sdir = Paths.session_dir ~slug:config.slug in
+  Core_unix.mkdir_p ~perm:0o700 sdir;
+  let sock_path = Paths.socket_path ~slug:config.slug in
+  match%bind
+    acquire_lock_with_retry ~lock_path:(Paths.lock_path ~slug:config.slug) ~sock_path
+  with
+  | None -> Shutdown.exit 0
+  | Some lock_fd ->
     (* Detach into a fresh POSIX session so closing the caller's PTY/shell never
        delivers SIGHUP to this daemon or to Chrome (which installs its own
        SIGHUP shutdown handler, overriding SIG_IGN). *)
     (try ignore (posix_setsid () : int) with
      | _ -> ());
     Stdlib.Sys.set_signal Stdlib.Sys.sighup Stdlib.Sys.Signal_ignore;
-    let sock_path = Paths.socket_path ~slug:config.slug in
     (try Core_unix.unlink sock_path with _ -> ());
     let st = make_state config in
     let seq = Throttle.Sequencer.create ~continue_on_error:true () in
@@ -2452,7 +2754,7 @@ let run_daemon (config : Config.t) =
      | Config.Persistent | Config.Explicit _ -> ());
     (try Core_unix.unlink sock_path with _ -> ());
     Core_unix.close lock_fd;
-    Shutdown.exit 0)
+    Shutdown.exit 0
 ;;
 
 module Host_config = struct
@@ -2469,25 +2771,15 @@ end
 let run_host_daemon (hcfg : Host_config.t) =
   let sroot = Paths.sessions_root () in
   Core_unix.mkdir_p ~perm:0o700 sroot;
-  let lock_fd =
-    Core_unix.openfile
-      (Paths.host_lock_path ())
-      ~mode:[ O_RDWR; O_CREAT; O_CLOEXEC ]
-      ~perm:0o600
-  in
-  let locked =
-    try Core_unix.flock lock_fd Core_unix.Flock_command.lock_exclusive with
-    | _ -> false
-  in
-  if not locked
-  then (
-    Core_unix.close lock_fd;
-    Shutdown.exit 0)
-  else (
+  let sock_path = Paths.host_socket_path () in
+  match%bind
+    acquire_lock_with_retry ~lock_path:(Paths.host_lock_path ()) ~sock_path
+  with
+  | None -> Shutdown.exit 0
+  | Some lock_fd ->
     (try ignore (posix_setsid () : int) with
      | _ -> ());
     Stdlib.Sys.set_signal Stdlib.Sys.sighup Stdlib.Sys.Signal_ignore;
-    let sock_path = Paths.host_socket_path () in
     (try Core_unix.unlink sock_path with _ -> ());
     let sessions : (state * unit Throttle.Sequencer.t) String.Table.t =
       String.Table.create ()
@@ -2884,33 +3176,5 @@ let run_host_daemon (hcfg : Host_config.t) =
     in
     (try Core_unix.unlink sock_path with _ -> ());
     Core_unix.close lock_fd;
-    Shutdown.exit 0)
-;;
-
-let send_request_to_socket ~sock_path ?session ?(timeout = Time_float.Span.of_sec 60.) req =
-  let where = Tcp.Where_to_connect.of_file sock_path in
-  match%map
-    Clock.with_timeout
-      timeout
-      (Monitor.try_with_or_error (fun () ->
-         Tcp.with_connection where (fun _sock reader writer ->
-           Writer.write_line
-             writer
-             (Yojson.Safe.to_string (Ixprobe_protocol.Request.to_yojson ?session req));
-           let%bind () = Writer.flushed writer in
-           match%map Reader.read_line reader with
-           | `Eof -> failwith "Daemon closed connection before replying."
-           | `Ok line -> line)))
-  with
-  | `Timeout -> Error `Timeout
-  | `Result (Error err) -> Error (`Connect (Error.to_string_hum err))
-  | `Result (Ok line) -> Ok line
-;;
-
-let send_request ~slug ?timeout req =
-  send_request_to_socket ~sock_path:(Paths.socket_path ~slug) ?timeout req
-;;
-
-let send_host_request ?session ?timeout req =
-  send_request_to_socket ~sock_path:(Paths.host_socket_path ()) ?session ?timeout req
+    Shutdown.exit 0
 ;;

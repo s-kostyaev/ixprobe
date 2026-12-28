@@ -1192,3 +1192,56 @@ module Page_classifier = struct
       else "content"
   ;;
 end
+
+module Filename_util = struct
+  let is_forbidden_char = function
+    | '/' | '\\' | '\x00' .. '\x1f' | '\x7f' -> true
+    | _ -> false
+  ;;
+
+  let sanitize ~fallback raw =
+    let base =
+      String.split_on_chars raw ~on:[ '/'; '\\' ]
+      |> List.filter ~f:(Fn.non String.is_empty)
+      |> List.last
+      |> Option.value ~default:""
+      |> String.strip
+    in
+    let cleaned =
+      String.map base ~f:(fun c -> if is_forbidden_char c then '_' else c)
+      |> String.lstrip ~drop:(fun c -> Char.equal c '.' || Char.is_whitespace c)
+      |> String.rstrip ~drop:Char.is_whitespace
+    in
+    let candidate =
+      if String.is_empty cleaned
+         || String.equal cleaned "."
+         || String.equal cleaned ".."
+      then fallback
+      else cleaned
+    in
+    if String.length candidate <= 180
+    then candidate
+    else (
+      match String.rsplit2 candidate ~on:'.' with
+      | Some (stem, ext)
+        when (not (String.is_empty stem))
+             && String.length ext >= 1
+             && String.length ext <= 16 ->
+        let max_stem = Int.max 1 (180 - String.length ext - 1) in
+        Utf8.truncate_bytes stem ~max_bytes:max_stem ^ "." ^ ext
+      | _ -> Utf8.truncate_bytes candidate ~max_bytes:180)
+  ;;
+
+  let with_suffix name ~n =
+    if n <= 1
+    then name
+    else (
+      match String.rsplit2 name ~on:'.' with
+      | Some (stem, ext)
+        when (not (String.is_empty stem))
+             && String.length ext >= 1
+             && String.length ext <= 16 ->
+        sprintf "%s-%d.%s" stem n ext
+      | _ -> sprintf "%s-%d" name n)
+  ;;
+end

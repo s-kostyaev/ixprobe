@@ -94,7 +94,8 @@ Each named `--session <slug>` (default `default`) owns:
 ├── lifecycle.lock
 ├── daemon.sock
 ├── state.json
-└── artifacts/
+├── artifacts/
+└── downloads/
 ```
 
 Profile modes are orthogonal and explicit:
@@ -172,12 +173,14 @@ Commands:
 - `ixprobe inspect <ref|css> [--session S]`
 - `ixprobe click <ref|css> [--session S]`
 - `ixprobe fill <ref|css> <value> [--session S]`
+- `ixprobe upload <ref|css> <file>... [--session S]` — attaches one or more local files to an `<input type="file">` via CDP `DOM.setFileInputFiles` (validating file existence and `multiple` support) and returns the standard compound action delta.
 - `ixprobe press <key> [--target <ref|css>] [--session S]`
 - `ixprobe scroll [--x N] [--y N] [--target <ref|css>] [--session S]`
 - `ixprobe eval <js> [--session S]`
 - `ixprobe check [--session S]`
 - `ixprobe console [--session S] [--level error|warn|all] [--since-last] [--limit N]`
 - `ixprobe network [--session S] [--failed] [--since-last] [--limit N]`
+- `ixprobe downloads [--session S] [--since-last] [--wait] [--timeout-ms MS] [--limit N] [--out PATH]` — lists files downloaded into `<session>/downloads/`, optionally waits for active or incoming downloads to complete, and optionally copies the latest completed file to `--out`.
 - `ixprobe screenshot [--session S] [--out PATH] [--full-page] [--selector <ref|css>] [--annotate]`
 - `ixprobe render <url> --rendered-dom PATH --metadata PATH [--raw-response PATH] [--session S] [--headed] [--public-only] [--block-media] [--max-requests N]` — atomic page renderer for pipelines such as `sandwalk` / `swq`: renders in an isolated ephemeral `BrowserContext` (or a temporary tab inside `--session S` when reusing persistent auth cookies), optionally enforces public-IP SSRF checks and blocks `Image`/`Font`/`Media` via CDP `Fetch.enable`, and writes rendered DOM HTML, raw response HTML, and structured metadata JSON.
 - `ixprobe status [--session S]`

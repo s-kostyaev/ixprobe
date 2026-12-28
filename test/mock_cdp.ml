@@ -46,6 +46,8 @@ let run ~port_file =
   let current_url = ref "about:blank" in
   let current_title = ref "Blank" in
   let listening_port = ref 0 in
+  let download_dir = ref None in
+  let last_clicked_object = ref "" in
   let%bind server =
     Tcp.Server.create
       ~on_handler_error:`Ignore
@@ -154,6 +156,12 @@ let run ~port_file =
                       writer
                       ~id
                       (`Assoc [ "product", `String "Chrome/136.0.0.0" ])
+                  | "Browser.setDownloadBehavior" ->
+                    let dir = string_field params "downloadPath" in
+                    if not (String.is_empty dir) then download_dir := Some dir;
+                    send_cdp_result writer ~id (`Assoc [])
+                  | "DOM.setFileInputFiles" ->
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [])
                   | "Page.navigate" ->
                     let u = string_field params "url" in
                     current_url := u;
@@ -260,8 +268,14 @@ let run ~port_file =
                         ])
                   | "Runtime.callFunctionOn" ->
                     let decl = string_field params "functionDeclaration" in
+                    let obj_id = string_field params "objectId" in
                     let value =
-                      if String.is_substring decl ~substring:"getBoundingClientRect" && String.is_substring decl ~substring:"computed"
+                      if String.is_substring decl ~substring:"is_file"
+                      then
+                        if String.equal obj_id "obj-file"
+                        then `Assoc [ "is_file", `Bool true; "multiple", `Bool false ]
+                        else `Assoc [ "is_file", `Bool false; "multiple", `Bool false ]
+                      else if String.is_substring decl ~substring:"getBoundingClientRect" && String.is_substring decl ~substring:"computed"
                       then
                         `Assoc
                           [ "tag", `String "button"
@@ -273,7 +287,9 @@ let run ~port_file =
                           ; "computed", `Assoc [ "display", `String "inline-flex" ]
                           ]
                       else if String.is_substring decl ~substring:"r.left + r.width / 2"
-                      then `Assoc [ "x", `Float 60.; "y", `Float 38.; "width", `Float 100.; "height", `Float 36. ]
+                      then (
+                        last_clicked_object := obj_id;
+                        `Assoc [ "x", `Float 60.; "y", `Float 38.; "width", `Float 100.; "height", `Float 36. ])
                       else if String.is_substring decl ~substring:"w: r.width"
                       then `Assoc [ "x", `Float 10.; "y", `Float 20.; "w", `Float 100.; "h", `Float 36. ]
                       else `Bool true
@@ -282,38 +298,79 @@ let run ~port_file =
                   | "Input.dispatchMouseEvent" ->
                     if String.equal (string_field params "type") "mouseReleased"
                     then (
-                      send_cdp_event
-                        writer
-                        ?session_id:sid
-                        ~method_:"Runtime.consoleAPICalled"
-                        (`Assoc
-                          [ "type", `String "error"
-                          ; "args", `List [ `Assoc [ "value", `String "Save handler threw TypeError" ] ]
-                          ]);
-                      send_cdp_event
-                        writer
-                        ?session_id:sid
-                        ~method_:"Network.requestWillBeSent"
-                        (`Assoc
-                          [ "requestId", `String "req-1"
-                          ; "request", `Assoc [ "url", `String "http://localhost:5173/api/save"; "method", `String "POST" ]
-                          ]);
-                      send_cdp_event
-                        writer
-                        ?session_id:sid
-                        ~method_:"Network.responseReceived"
-                        (`Assoc
-                          [ "requestId", `String "req-1"
-                          ; "response", `Assoc [ "url", `String "http://localhost:5173/api/save"; "status", `Int 500; "statusText", `String "Internal Server Error" ]
-                          ]);
-                      send_cdp_event
-                        writer
-                        ?session_id:sid
-                        ~method_:"Network.loadingFinished"
-                        (`Assoc [ "requestId", `String "req-1" ]));
+                      if String.equal !last_clicked_object "obj-dl"
+                      then (
+                        let payload = "col1,col2\n1,2\n" in
+                        Option.iter !download_dir ~f:(fun dir ->
+                          Core_unix.mkdir_p ~perm:0o700 dir;
+                          Out_channel.write_all (Filename.concat dir "dl-guid-1") ~data:payload);
+                        send_cdp_event
+                          writer
+                          ~method_:"Browser.downloadWillBegin"
+                          (`Assoc
+                            [ "frameId", `String "f1"
+                            ; "guid", `String "dl-guid-1"
+                            ; "url", `String "http://localhost:5173/export/report.csv"
+                            ; "suggestedFilename", `String "report.csv"
+                            ]);
+                        send_cdp_event
+                          writer
+                          ~method_:"Browser.downloadProgress"
+                          (`Assoc
+                            [ "guid", `String "dl-guid-1"
+                            ; "totalBytes", `Int (String.length payload)
+                            ; "receivedBytes", `Int (String.length payload)
+                            ; "state", `String "completed"
+                            ]))
+                      else (
+                        send_cdp_event
+                          writer
+                          ?session_id:sid
+                          ~method_:"Runtime.consoleAPICalled"
+                          (`Assoc
+                            [ "type", `String "error"
+                            ; "args", `List [ `Assoc [ "value", `String "Save handler threw TypeError" ] ]
+                            ]);
+                        send_cdp_event
+                          writer
+                          ?session_id:sid
+                          ~method_:"Network.requestWillBeSent"
+                          (`Assoc
+                            [ "requestId", `String "req-1"
+                            ; "request", `Assoc [ "url", `String "http://localhost:5173/api/save"; "method", `String "POST" ]
+                            ]);
+                        send_cdp_event
+                          writer
+                          ?session_id:sid
+                          ~method_:"Network.responseReceived"
+                          (`Assoc
+                            [ "requestId", `String "req-1"
+                            ; "response", `Assoc [ "url", `String "http://localhost:5173/api/save"; "status", `Int 500; "statusText", `String "Internal Server Error" ]
+                            ]);
+                        send_cdp_event
+                          writer
+                          ?session_id:sid
+                          ~method_:"Network.loadingFinished"
+                          (`Assoc [ "requestId", `String "req-1" ])));
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [])
                   | "Runtime.evaluate" ->
                     let expr = string_field params "expression" in
+                    if String.is_prefix expr ~prefix:"document.querySelector("
+                    then (
+                      let oid =
+                        if String.is_substring expr ~substring:"#file-input"
+                        then Some "obj-file"
+                        else if String.is_substring expr ~substring:"#download-btn"
+                        then Some "obj-dl"
+                        else None
+                      in
+                      let res =
+                        match oid with
+                        | Some id_s -> `Assoc [ "type", `String "object"; "objectId", `String id_s ]
+                        | None -> `Assoc [ "type", `String "object"; "subtype", `String "null" ]
+                      in
+                      send_cdp_result writer ~id ?session_id:sid (`Assoc [ "result", res ]))
+                    else (
                     let value =
                       if String.equal expr "location.href"
                       then `String !current_url
@@ -350,7 +407,7 @@ let run ~port_file =
                           ]
                       else `String "eval-ok"
                     in
-                    send_cdp_result writer ~id ?session_id:sid (`Assoc [ "result", `Assoc [ "value", value ] ])
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [ "result", `Assoc [ "value", value ] ]))
                   | "Page.captureScreenshot" ->
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [ "data", `String sample_png_b64 ])
                   | _ -> send_cdp_result writer ~id ?session_id:sid (`Assoc []))

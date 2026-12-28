@@ -41,15 +41,22 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
    ```console
    ixprobe click e12 [--session <name>]
    ixprobe fill e14 "value" [--session <name>]
+   ixprobe upload e15 ./report.pdf [--session <name>]
    ixprobe press Enter --target e14 [--session <name>]
    ixprobe scroll --y 600 [--session <name>]
    ```
    Every action returns `url_changed`, `new_console_errors`, `new_page_errors`,
-   and `new_failed_requests`. Inspect details only when counts are non-zero:
+   and `new_failed_requests` (plus `new_downloads` and `download_previews` with
+   local file paths when an action triggers a file download). Inspect details
+   only when counts are non-zero:
    ```console
    ixprobe console --level error --since-last [--session <name>]
    ixprobe network --failed --since-last [--session <name>]
+   ixprobe downloads --wait [--since-last] [--out ./file.csv] [--session <name>]
    ```
+   Downloaded files are stored under `<state-dir>/sessions/<name>/downloads/`
+   with sanitized original filenames, so sandboxed agents can read them directly
+   or copy the latest completed file with `--out`.
 
 5. **Inspect exact layout and CSS cascade when styling looks wrong**:
    ```console
