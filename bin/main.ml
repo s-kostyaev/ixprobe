@@ -710,6 +710,34 @@ let dialog_command =
              ()))
 ;;
 
+let tabs_command =
+  Command.async
+    ~summary:"List open browser tabs in the session with short IDs (t1, t2, ...)."
+    (let%map_open.Command session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         send_or_fail ~slug Ixprobe_protocol.Request.Tabs))
+;;
+
+let tab_command =
+  Command.async
+    ~summary:"Switch to a tab (tN), open a new tab (`new [URL]`), or close a tab (`close [tN]`)."
+    (let%map_open.Command action_or_id = anon ("TAB_OR_ACTION" %: string)
+     and arg = anon (maybe ("ARG" %: string))
+     and session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         match String.lowercase (String.strip action_or_id) with
+         | "new" ->
+           send_or_fail ~slug (Ixprobe_protocol.Request.Tab_new { url = arg })
+         | "close" ->
+           send_or_fail ~slug (Ixprobe_protocol.Request.Tab_close { target = arg })
+         | _ ->
+           send_or_fail
+             ~slug
+             (Ixprobe_protocol.Request.Tab_switch { target = String.strip action_or_id })))
+;;
+
 let eval_command =
   Command.async
     ~summary:"Evaluate JavaScript in the page and return bounded JSON."
@@ -1323,6 +1351,8 @@ let command =
     ; "press", press_command
     ; "scroll", scroll_command
     ; "dialog", dialog_command
+    ; "tabs", tabs_command
+    ; "tab", tab_command
     ; "eval", eval_command
     ; "check", check_command
     ; "console", console_command

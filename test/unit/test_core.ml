@@ -120,6 +120,10 @@ let%expect_test "Protocol request JSON roundtrip" =
     ; Resume { headless = true }
     ; Click { target = "e2" }
     ; Dialog { accept = true; prompt_text = Some "Ada" }
+    ; Tabs
+    ; Tab_switch { target = "t2" }
+    ; Tab_new { url = Some "https://example.com" }
+    ; Tab_close { target = Some "t2" }
     ; Network
         { id = Some "n3"
         ; failed_only = false
@@ -167,6 +171,10 @@ let%expect_test "Protocol request JSON roundtrip" =
     | Ok _ -> print_endline "bad-session"
     | Error e -> printf "err: %s\n" e);
   [%expect {|
+    ok
+    ok
+    ok
+    ok
     ok
     ok
     ok

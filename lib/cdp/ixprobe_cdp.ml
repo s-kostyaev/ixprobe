@@ -219,10 +219,19 @@ module Events = struct
     ; url : string
     }
 
+  type tab_entry =
+    { id : string
+    ; target_id : string
+    ; created_seq : int
+    ; mutable url : string
+    ; mutable title : string
+    }
+
   type t =
     { mutable next_seq : int
     ; mutable next_network_id : int
     ; mutable next_download_id : int
+    ; mutable next_tab_id : int
     ; console : console_entry Queue.t
     ; network : network_entry Queue.t
     ; network_by_id : (string, network_entry) Hashtbl.t
@@ -230,6 +239,9 @@ module Events = struct
     ; downloads : download_entry Queue.t
     ; downloads_by_id : (string, download_entry) Hashtbl.t
     ; downloads_by_guid : (string, download_entry) Hashtbl.t
+    ; tabs_by_id : (string, tab_entry) Hashtbl.t
+    ; tabs_by_target : (string, tab_entry) Hashtbl.t
+    ; mutable active_target_id : string option
     ; inflight : (string, inflight_entry) Hashtbl.t
     ; mutable current_url : string
     ; mutable last_console_seq : int
@@ -248,6 +260,7 @@ module Events = struct
     { next_seq = 0
     ; next_network_id = 0
     ; next_download_id = 0
+    ; next_tab_id = 0
     ; console = Queue.create ()
     ; network = Queue.create ()
     ; network_by_id = String.Table.create ()
@@ -255,6 +268,9 @@ module Events = struct
     ; downloads = Queue.create ()
     ; downloads_by_id = String.Table.create ()
     ; downloads_by_guid = String.Table.create ()
+    ; tabs_by_id = String.Table.create ()
+    ; tabs_by_target = String.Table.create ()
+    ; active_target_id = None
     ; inflight = String.Table.create ()
     ; current_url = "about:blank"
     ; last_console_seq = 0
@@ -266,6 +282,95 @@ module Events = struct
     ; dialog_waiters = []
     ; dialog_closed_waiters = []
     }
+  ;;
+
+  let is_user_page_url url =
+    not
+      (String.is_prefix url ~prefix:"devtools://"
+       || String.is_prefix url ~prefix:"chrome-extension://")
+  ;;
+
+  let alloc_tab_id t =
+    t.next_tab_id <- t.next_tab_id + 1;
+    sprintf "t%d" t.next_tab_id
+  ;;
+
+  let upsert_tab t ~target_id ~url ~title ~record_seq =
+    match Hashtbl.find t.tabs_by_target target_id with
+    | Some tab ->
+      if not (String.is_empty url) then tab.url <- url;
+      if not (String.is_empty title) then tab.title <- title;
+      tab
+    | None ->
+      let id = alloc_tab_id t in
+      let created_seq =
+        if record_seq
+        then (
+          t.next_seq <- t.next_seq + 1;
+          t.next_seq)
+        else 0
+      in
+      let tab = { id; target_id; created_seq; url; title } in
+      Hashtbl.set t.tabs_by_target ~key:target_id ~data:tab;
+      Hashtbl.set t.tabs_by_id ~key:id ~data:tab;
+      tab
+  ;;
+
+  let remove_tab t ~target_id =
+    match Hashtbl.find_and_remove t.tabs_by_target target_id with
+    | Some tab -> Hashtbl.remove t.tabs_by_id tab.id
+    | None -> ()
+  ;;
+
+  let clear_tabs t =
+    Hashtbl.clear t.tabs_by_target;
+    Hashtbl.clear t.tabs_by_id;
+    t.active_target_id <- None
+  ;;
+
+  let set_active_target_id t tid = t.active_target_id <- tid
+  let active_target_id t = t.active_target_id
+
+  let find_tab t id_or_target =
+    match Hashtbl.find t.tabs_by_id id_or_target with
+    | Some _ as hit -> hit
+    | None -> Hashtbl.find t.tabs_by_target id_or_target
+  ;;
+
+  let sync_tabs t infos =
+    let live = String.Hash_set.create () in
+    List.iter infos ~f:(fun (target_id, url, title) ->
+      if is_user_page_url url
+      then (
+        Hash_set.add live target_id;
+        ignore (upsert_tab t ~target_id ~url ~title ~record_seq:false : tab_entry)));
+    let stale =
+      Hashtbl.keys t.tabs_by_target
+      |> List.filter ~f:(fun tid -> not (Hash_set.mem live tid))
+    in
+    List.iter stale ~f:(fun target_id -> remove_tab t ~target_id)
+  ;;
+
+  let tab_to_yojson t (tab : tab_entry) =
+    let active = Option.equal String.equal t.active_target_id (Some tab.target_id) in
+    `Assoc
+      [ "id", `String tab.id
+      ; "target_id", `String tab.target_id
+      ; "url", `String tab.url
+      ; "title", `String tab.title
+      ; "active", `Bool active
+      ]
+  ;;
+
+  let tabs_list t =
+    Hashtbl.data t.tabs_by_target
+    |> List.sort ~compare:(fun a b ->
+      let num s =
+        if String.length s > 1
+        then Int.of_string_opt (String.drop_prefix s 1) |> Option.value ~default:0
+        else 0
+      in
+      Int.compare (num a.id) (num b.id))
   ;;
 
   let alloc_network_id t =
@@ -774,6 +879,39 @@ module Events = struct
              if String.equal state "completed"
              then finalize_download_file t entry ~cdp_file_path;
              notify_download_waiters t))
+       | "Target.targetCreated" ->
+         (match assoc_find fields "targetInfo" with
+          | Some (`Assoc tf) ->
+            let kind = string_field tf "type" in
+            let tid = string_field tf "targetId" in
+            let url = string_field tf "url" in
+            let title = string_field tf "title" in
+            if String.equal kind "page"
+               && (not (String.is_empty tid))
+               && is_user_page_url url
+            then ignore (upsert_tab t ~target_id:tid ~url ~title ~record_seq:true : tab_entry)
+          | _ -> ())
+       | "Target.targetInfoChanged" ->
+         (match assoc_find fields "targetInfo" with
+          | Some (`Assoc tf) ->
+            let kind = string_field tf "type" in
+            let tid = string_field tf "targetId" in
+            let url = string_field tf "url" in
+            let title = string_field tf "title" in
+            if String.equal kind "page" && not (String.is_empty tid)
+            then (
+              match Hashtbl.find t.tabs_by_target tid with
+              | Some tab ->
+                if not (String.is_empty url) then tab.url <- url;
+                if not (String.is_empty title) then tab.title <- title
+              | None ->
+                if is_user_page_url url
+                then
+                  ignore (upsert_tab t ~target_id:tid ~url ~title ~record_seq:true : tab_entry))
+          | _ -> ())
+       | "Target.targetDestroyed" ->
+         let tid = string_field fields "targetId" in
+         if not (String.is_empty tid) then remove_tab t ~target_id:tid
        | "Page.javascriptDialogOpening" ->
          let kind =
            match string_field fields "type" with
@@ -855,6 +993,18 @@ module Events = struct
                ])
           :: !new_dls);
     let new_dls = List.rev !new_dls in
+    let new_tabs =
+      tabs_list t
+      |> List.filter ~f:(fun tab ->
+        tab.created_seq > since_seq
+        && not (Option.equal String.equal t.active_target_id (Some tab.target_id)))
+      |> List.map ~f:(fun tab ->
+        `Assoc
+          [ "id", `String tab.id
+          ; "url", `String tab.url
+          ; "title", `String tab.title
+          ])
+    in
     `Assoc
       ([ "new_console_errors", `Int (List.length console_errs)
        ; "new_page_errors", `Int (List.length page_errs)
@@ -871,6 +1021,13 @@ module Events = struct
         else
           [ "new_downloads", `Int (List.length new_dls)
           ; "download_previews", `List (List.take new_dls 5)
+          ])
+       @
+       (if List.is_empty new_tabs
+        then []
+        else
+          [ "new_tabs", `Int (List.length new_tabs)
+          ; "tab_previews", `List (List.take new_tabs 5)
           ])
        @
        match t.open_dialog with
