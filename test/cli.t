@@ -67,6 +67,20 @@ Scroll reports post-settle scroll position, growth, and boundary flags:
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe scroll --y 600 --session demo | jq -c '{ok, action: .result.action, y: .result.position.y, sh: .result.position.scroll_height, before: .result.position.scroll_height_before, grew: .result.position.grew, at_top: .result.position.at_top, at_bottom: .result.position.at_bottom}'
   {"ok":true,"action":"scroll","y":600,"sh":3200,"before":2400,"grew":true,"at_top":false,"at_bottom":false}
 
+JavaScript dialogs do not deadlock actions; subsequent commands fail fast with DIALOG_OPEN until `ixprobe dialog` handles them:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click "#confirm-btn" --session demo | jq -c '{ok, action: .result.action, dlg_type: .result.dialog_open.type, dlg_msg: .result.dialog_open.message, has_next: (.next | contains("ixprobe dialog accept"))}'
+  {"ok":true,"action":"click","dlg_type":"confirm","dlg_msg":"Delete item?","has_next":true}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe snapshot --session demo | jq -c '{ok, domain: .error.domain, code: .error.code, has_next: (.next | contains("ixprobe dialog accept"))}'
+  {"ok":false,"domain":"contract","code":"DIALOG_OPEN","has_next":true}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe dialog accept --session demo | jq -c '{ok, action: .result.action, accepted: .result.accepted, dlg_type: .result.dialog_type, msg: .result.message}'
+  {"ok":true,"action":"dialog","accepted":true,"dlg_type":"confirm","msg":"Delete item?"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe dialog accept --session demo | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"NO_DIALOG_OPEN"}
+
 Unknown refs return a contract error pointing back to snapshot:
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click e99 --session demo | jq -c '{ok, domain: .error.domain, code: .error.code, next}'

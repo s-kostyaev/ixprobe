@@ -79,6 +79,9 @@ FILES_HTML = """<!doctype html>
   <div id="upload-result">NONE</div>
   <a id="dl-link" href="/download/hello.txt" download="hello.txt">Download report</a>
   <a id="slow-dl-link" href="/download/slow.bin" download="slow.bin">Download huge</a>
+  <button id="confirm-btn">Confirm Action</button>
+  <button id="prompt-btn">Prompt Name</button>
+  <div id="dialog-result">NONE</div>
   <div style="height: 2200px;">Tall spacer</div>
   <div id="feed"></div>
   <div id="bottom-marker">BOTTOM</div>
@@ -92,6 +95,14 @@ FILES_HTML = """<!doctype html>
     }
     document.getElementById("single-file").addEventListener("change", (e) => showFiles(e.target));
     document.getElementById("multi-file").addEventListener("change", (e) => showFiles(e.target));
+    document.getElementById("confirm-btn").addEventListener("click", () => {
+      const ok = window.confirm("Proceed with action?");
+      document.getElementById("dialog-result").textContent = "CONFIRM:" + ok;
+    });
+    document.getElementById("prompt-btn").addEventListener("click", () => {
+      const val = window.prompt("Your name?", "guest");
+      document.getElementById("dialog-result").textContent = "PROMPT:" + val;
+    });
     let feedLoaded = false;
     window.addEventListener("scroll", () => {
       const doc = document.scrollingElement || document.documentElement;
@@ -322,6 +333,24 @@ printf '%s\n' "$sc_end" | jq -e '
   and .result.position.at_bottom == true
   and .result.position.y > 2000
 ' >/dev/null
+
+dlg_c=$("$BIN" click "#confirm-btn" --session live-files)
+printf '%s\n' "$dlg_c" | jq -e '
+  .ok == true
+  and .result.dialog_open.type == "confirm"
+  and .result.dialog_open.message == "Proceed with action?"
+' >/dev/null
+dlg_guard=$("$BIN" snapshot --session live-files || true)
+printf '%s\n' "$dlg_guard" | jq -e '.ok == false and .error.code == "DIALOG_OPEN"' >/dev/null
+"$BIN" dialog accept --session live-files | jq -e '.ok == true and .result.accepted == true' >/dev/null
+dlg_res=$("$BIN" eval 'document.getElementById("dialog-result").textContent' --session live-files | jq -r '.result.value')
+[ "$dlg_res" = "CONFIRM:true" ] || { echo "Expected CONFIRM:true, got $dlg_res" >&2; exit 1; }
+
+dlg_p=$("$BIN" click "#prompt-btn" --session live-files)
+printf '%s\n' "$dlg_p" | jq -e '.ok == true and .result.dialog_open.type == "prompt"' >/dev/null
+"$BIN" dialog accept --prompt-text "Ada" --session live-files | jq -e '.ok == true and .result.accepted == true' >/dev/null
+dlg_pres=$("$BIN" eval 'document.getElementById("dialog-result").textContent' --session live-files | jq -r '.result.value')
+[ "$dlg_pres" = "PROMPT:Ada" ] || { echo "Expected PROMPT:Ada, got $dlg_pres" >&2; exit 1; }
 
 "$BIN" serve >/dev/null
 "$BIN" render "$BASE/files" --rendered-dom "$TMP/r.html" --metadata "$TMP/m.json" >/dev/null

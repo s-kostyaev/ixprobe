@@ -680,6 +680,36 @@ let scroll_command =
          send_or_fail ~slug (Ixprobe_protocol.Request.Scroll { x; y; target })))
 ;;
 
+let dialog_command =
+  Command.async
+    ~summary:"Accept or dismiss an open JavaScript dialog (alert/confirm/prompt/beforeunload)."
+    (let%map_open.Command action = anon ("ACTION" %: string)
+     and prompt_text =
+       flag
+         "--prompt-text"
+         (optional string)
+         ~doc:"TEXT Text to submit when accepting a JavaScript prompt()"
+     and session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         match String.lowercase (String.strip action) with
+         | "accept" | "ok" ->
+           send_or_fail
+             ~slug
+             (Ixprobe_protocol.Request.Dialog { accept = true; prompt_text })
+         | "dismiss" | "cancel" ->
+           send_or_fail
+             ~slug
+             (Ixprobe_protocol.Request.Dialog { accept = false; prompt_text = None })
+         | other ->
+           fail
+             ~domain:Ixprobe_core.Error_domain.Contract
+             ~code:"INVALID_DIALOG_ACTION"
+             ~message:
+               (sprintf "Invalid dialog action %S (expected \"accept\" or \"dismiss\")." other)
+             ()))
+;;
+
 let eval_command =
   Command.async
     ~summary:"Evaluate JavaScript in the page and return bounded JSON."
@@ -1267,6 +1297,7 @@ let command =
     ; "upload", upload_command
     ; "press", press_command
     ; "scroll", scroll_command
+    ; "dialog", dialog_command
     ; "eval", eval_command
     ; "check", check_command
     ; "console", console_command

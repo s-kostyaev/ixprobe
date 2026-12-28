@@ -192,6 +192,14 @@ module Events = struct
     ; mutable path : string option
     }
 
+  type dialog_info =
+    { seq : int
+    ; kind : string
+    ; message : string
+    ; default_prompt : string
+    ; url : string
+    }
+
   type t =
     { mutable next_seq : int
     ; mutable next_download_id : int
@@ -207,6 +215,9 @@ module Events = struct
     ; mutable last_downloads_seq : int
     ; mutable downloads_dir : string option
     ; mutable download_waiters : unit Ivar.t list
+    ; mutable open_dialog : dialog_info option
+    ; mutable dialog_waiters : dialog_info Ivar.t list
+    ; mutable dialog_closed_waiters : unit Ivar.t list
     }
 
   let max_entries = 500
@@ -226,7 +237,51 @@ module Events = struct
     ; last_downloads_seq = 0
     ; downloads_dir = None
     ; download_waiters = []
+    ; open_dialog = None
+    ; dialog_waiters = []
+    ; dialog_closed_waiters = []
     }
+  ;;
+
+  let open_dialog t = t.open_dialog
+
+  let clear_open_dialog t =
+    t.open_dialog <- None;
+    let waiters = t.dialog_closed_waiters in
+    t.dialog_closed_waiters <- [];
+    List.iter waiters ~f:(fun iv -> Ivar.fill_if_empty iv ())
+  ;;
+
+  let dialog_to_yojson (d : dialog_info) =
+    `Assoc
+      ([ "type", `String d.kind
+       ; "message", `String d.message
+       ; "url", `String d.url
+       ]
+       @
+       if String.is_empty d.default_prompt
+       then []
+       else [ "default_prompt", `String d.default_prompt ])
+  ;;
+
+  let wait_dialog_opened t =
+    match t.open_dialog with
+    | Some d -> Deferred.return d
+    | None ->
+      let iv = Ivar.create () in
+      t.dialog_waiters <- iv :: t.dialog_waiters;
+      Ivar.read iv
+  ;;
+
+  let wait_dialog_closed t ~timeout =
+    match t.open_dialog with
+    | None -> Deferred.return `Closed
+    | Some _ ->
+      let iv = Ivar.create () in
+      t.dialog_closed_waiters <- iv :: t.dialog_closed_waiters;
+      (match%map Clock.with_timeout timeout (Ivar.read iv) with
+       | `Result () -> `Closed
+       | `Timeout -> `Timeout)
   ;;
 
   let push_bounded q item =
@@ -592,6 +647,29 @@ module Events = struct
              if String.equal state "completed"
              then finalize_download_file t entry ~cdp_file_path;
              notify_download_waiters t))
+       | "Page.javascriptDialogOpening" ->
+         let kind =
+           match string_field fields "type" with
+           | "" -> "alert"
+           | k -> k
+         in
+         let message =
+           Ixprobe_core.Utf8.truncate_bytes (string_field fields "message") ~max_bytes:1000
+         in
+         let default_prompt =
+           Ixprobe_core.Utf8.truncate_bytes (string_field fields "defaultPrompt") ~max_bytes:400
+         in
+         let url =
+           Ixprobe_core.Utf8.truncate_bytes (string_field fields "url") ~max_bytes:400
+         in
+         let seq = next_seq t in
+         let info = { seq; kind; message; default_prompt; url } in
+         t.open_dialog <- Some info;
+         let waiters = t.dialog_waiters in
+         t.dialog_waiters <- [];
+         List.iter waiters ~f:(fun iv -> Ivar.fill_if_empty iv info)
+       | "Page.javascriptDialogClosed" ->
+         clear_open_dialog t
        | "Page.frameNavigated" ->
          (match assoc_find fields "frame" with
           | Some (`Assoc ff) ->
@@ -660,12 +738,16 @@ module Events = struct
        ; "failed_request_previews", `List (List.take failed_reqs 5)
        ]
        @
-       if List.is_empty new_dls
-       then []
-       else
-         [ "new_downloads", `Int (List.length new_dls)
-         ; "download_previews", `List (List.take new_dls 5)
-         ])
+       (if List.is_empty new_dls
+        then []
+        else
+          [ "new_downloads", `Int (List.length new_dls)
+          ; "download_previews", `List (List.take new_dls 5)
+          ])
+       @
+       match t.open_dialog with
+       | Some d -> [ "dialog_open", dialog_to_yojson d ]
+       | None -> [])
   ;;
 
   let console_list t ~level ~since_last ~limit =
