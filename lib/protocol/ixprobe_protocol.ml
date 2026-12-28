@@ -58,6 +58,10 @@ module Request = struct
         { accept : bool
         ; prompt_text : string option
         }
+    | Tabs
+    | Tab_switch of { target : string }
+    | Tab_new of { url : string option }
+    | Tab_close of { target : string option }
     | Eval of { js : string }
     | Check
     | Console of
@@ -171,6 +175,10 @@ module Request = struct
         ( "dialog"
         , List.filter_opt
             [ Some ("accept", `Bool accept); opt_string "prompt_text" prompt_text ] )
+      | Tabs -> "tabs", []
+      | Tab_switch { target } -> "tab_switch", [ "target", `String target ]
+      | Tab_new { url } -> "tab_new", List.filter_opt [ opt_string "url" url ]
+      | Tab_close { target } -> "tab_close", List.filter_opt [ opt_string "target" target ]
       | Eval { js } -> "eval", [ "js", `String js ]
       | Check -> "check", []
       | Console { level; since_last; limit } ->
@@ -404,6 +412,16 @@ module Request = struct
          let%bind accept = bool_field ~default:true fields "accept" in
          let%bind prompt_text = opt_string_field fields "prompt_text" in
          Ok (Dialog { accept; prompt_text })
+       | "tabs" -> Ok Tabs
+       | "tab_switch" ->
+         let%bind target = req_string fields "target" in
+         Ok (Tab_switch { target })
+       | "tab_new" ->
+         let%bind url = opt_string_field fields "url" in
+         Ok (Tab_new { url })
+       | "tab_close" ->
+         let%bind target = opt_string_field fields "target" in
+         Ok (Tab_close { target })
        | "eval" ->
          let%bind js = req_string fields "js" in
          Ok (Eval { js })

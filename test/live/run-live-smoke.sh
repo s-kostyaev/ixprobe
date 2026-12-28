@@ -79,6 +79,7 @@ FILES_HTML = """<!doctype html>
   <div id="upload-result">NONE</div>
   <a id="dl-link" href="/download/hello.txt" download="hello.txt">Download report</a>
   <a id="slow-dl-link" href="/download/slow.bin" download="slow.bin">Download huge</a>
+  <a id="blank-link" href="/auth" target="_blank" rel="noopener">Open Auth Tab</a>
   <button id="confirm-btn">Confirm Action</button>
   <button id="prompt-btn">Prompt Name</button>
   <div id="dialog-result">NONE</div>
@@ -371,6 +372,13 @@ printf '%s\n' "$dlg_p" | jq -e '.ok == true and .result.dialog_open.type == "pro
 "$BIN" dialog accept --prompt-text "Ada" --session live-files | jq -e '.ok == true and .result.accepted == true' >/dev/null
 dlg_pres=$("$BIN" eval 'document.getElementById("dialog-result").textContent' --session live-files | jq -r '.result.value')
 [ "$dlg_pres" = "PROMPT:Ada" ] || { echo "Expected PROMPT:Ada, got $dlg_pres" >&2; exit 1; }
+
+tab_click=$("$BIN" click "#blank-link" --session live-files)
+printf '%s\n' "$tab_click" | jq -e '.ok == true and .result.delta.new_tabs >= 1' >/dev/null
+new_tab_id=$(printf '%s\n' "$tab_click" | jq -r '.result.delta.tab_previews[-1].id')
+"$BIN" tabs --session live-files | jq -e '.ok == true and .result.count == 2' >/dev/null
+"$BIN" tab "$new_tab_id" --session live-files | jq -e '.ok == true and .result.tab.id == "'"$new_tab_id"'" and (.result.url | contains("/auth"))' >/dev/null
+"$BIN" tab close --session live-files | jq -e '.ok == true and .result.closed_tab == "'"$new_tab_id"'" and .result.remaining_tabs == 1' >/dev/null
 
 "$BIN" serve >/dev/null
 "$BIN" render "$BASE/files" --rendered-dom "$TMP/r.html" --metadata "$TMP/m.json" >/dev/null

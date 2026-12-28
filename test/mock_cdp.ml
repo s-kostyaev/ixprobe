@@ -49,6 +49,8 @@ let run ~port_file =
   let download_dir = ref None in
   let last_clicked_object = ref "" in
   let pending_dialog_click : (int * string option) option ref = ref None in
+  let extra_targets : (string * string * string) list ref = ref [] in
+  let next_target_num = ref 1 in
   let%bind server =
     Tcp.Server.create
       ~on_handler_error:`Ignore
@@ -127,29 +129,55 @@ let run ~port_file =
                  in
                  (match method_ with
                   | "Target.getTargets" ->
+                    let primary =
+                      `Assoc
+                        [ "targetId", `String "target-1"
+                        ; "type", `String "page"
+                        ; "url", `String !current_url
+                        ; "title", `String !current_title
+                        ]
+                    in
+                    let extras =
+                      List.map !extra_targets ~f:(fun (tid, u, ttl) ->
+                        `Assoc
+                          [ "targetId", `String tid
+                          ; "type", `String "page"
+                          ; "url", `String u
+                          ; "title", `String ttl
+                          ])
+                    in
                     send_cdp_result
                       writer
                       ~id
-                      (`Assoc
-                        [ ( "targetInfos"
-                          , `List
-                              [ `Assoc
-                                  [ "targetId", `String "target-1"
-                                  ; "type", `String "page"
-                                  ; "url", `String !current_url
-                                  ]
-                              ] )
-                        ])
+                      (`Assoc [ "targetInfos", `List (primary :: extras) ])
                   | "Target.createBrowserContext" ->
                     send_cdp_result
                       writer
                       ~id
                       (`Assoc [ "browserContextId", `String "ctx-1" ])
                   | "Target.createTarget" ->
+                    Int.incr next_target_num;
+                    let tid = sprintf "target-extra-%d" !next_target_num in
+                    let u = string_field params "url" in
+                    let is_ephemeral_ctx =
+                      Option.is_some (assoc_find params "browserContextId")
+                    in
+                    if not is_ephemeral_ctx
+                    then extra_targets := !extra_targets @ [ tid, u, "New Tab" ];
                     send_cdp_result
                       writer
                       ~id
-                      (`Assoc [ "targetId", `String "target-render-1" ])
+                      (`Assoc [ "targetId", `String tid ])
+                  | "Target.closeTarget" ->
+                    let tid = string_field params "targetId" in
+                    extra_targets :=
+                      List.filter !extra_targets ~f:(fun (t, _, _) ->
+                        not (String.equal t tid));
+                    send_cdp_event
+                      writer
+                      ~method_:"Target.targetDestroyed"
+                      (`Assoc [ "targetId", `String tid ]);
+                    send_cdp_result writer ~id (`Assoc [ "success", `Bool true ])
                   | "Target.attachToTarget" ->
                     send_cdp_result writer ~id (`Assoc [ "sessionId", `String "sess-1" ])
                   | "Browser.getVersion" ->
@@ -423,6 +451,23 @@ let run ~port_file =
                             ; "receivedBytes", `Int 1024
                             ; "state", `String "inProgress"
                             ]))
+                      else if String.equal !last_clicked_object "obj-blank"
+                      then (
+                        let tid = "target-popup-1" in
+                        let u = "http://localhost:5173/popup" in
+                        extra_targets := !extra_targets @ [ tid, u, "Popup Page" ];
+                        send_cdp_event
+                          writer
+                          ~method_:"Target.targetCreated"
+                          (`Assoc
+                            [ ( "targetInfo"
+                              , `Assoc
+                                  [ "targetId", `String tid
+                                  ; "type", `String "page"
+                                  ; "url", `String u
+                                  ; "title", `String "Popup Page"
+                                  ] )
+                            ]))
                       else if String.equal !last_clicked_object "obj-confirm"
                       then (
                         (* Mirror real Chrome: hold Input.dispatchMouseEvent until
@@ -506,6 +551,8 @@ let run ~port_file =
                         then Some "obj-multi-dl"
                         else if String.is_substring expr ~substring:"#slow-download-btn"
                         then Some "obj-slow-dl"
+                        else if String.is_substring expr ~substring:"#blank-link"
+                        then Some "obj-blank"
                         else if String.is_substring expr ~substring:"#confirm-btn"
                         then Some "obj-confirm"
                         else if String.is_substring expr ~substring:"#download-btn"

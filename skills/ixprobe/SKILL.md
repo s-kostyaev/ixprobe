@@ -56,7 +56,12 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
    ixprobe downloads [--id d1] [--wait] [--count N] [--since-last] [--out ./file.csv] [--session <name>]
    ixprobe downloads --cancel d2 [--session <name>]
    ixprobe dialog <accept|dismiss> [--prompt-text "text"] [--session <name>]
+   ixprobe tabs [--session <name>]
+   ixprobe tab <t2 | new [url] | close [t2]> [--session <name>]
    ```
+   When a click opens a `target="_blank"` link or popup, `delta.new_tabs` and
+   `delta.tab_previews` report the new tab ID (`t2`, …); switch to it with
+   `ixprobe tab t2` or close it with `ixprobe tab close`.
    Failed network previews include short IDs (`n1`, `n2`, …). Use
    `ixprobe network --id n3` to inspect headers (auth/cookie headers redacted),
    request payload, and an 8 KiB response preview; responses larger than 8 KiB

@@ -175,6 +175,23 @@ Downloads appear in action deltas with short IDs, support multi-file directory e
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --cancel d4 --out "$PWD/x" | jq -c '{ok, domain: .error.domain, code: .error.code}'
   {"ok":false,"domain":"contract","code":"CONFLICTING_DOWNLOAD_FLAGS"}
 
+Popup tabs appear in action deltas and can be listed, switched, created, and closed:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click "#blank-link" --session demo | jq -c '{ok, new_tabs: .result.delta.new_tabs, tab_id: .result.delta.tab_previews[0].id, tab_url: .result.delta.tab_previews[0].url}'
+  {"ok":true,"new_tabs":1,"tab_id":"t2","tab_url":"http://localhost:5173/popup"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe tabs --session demo | jq -c '{ok, count: .result.count, active: .result.active_tab, ids: [.result.tabs[].id]}'
+  {"ok":true,"count":2,"active":"t1","ids":["t1","t2"]}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe tab t2 --session demo | jq -c '{ok, action: .result.action, id: .result.tab.id, active: .result.tab.active}'
+  {"ok":true,"action":"tab_switch","id":"t2","active":true}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe tab close --session demo | jq -c '{ok, closed: .result.closed_tab, rem: .result.remaining_tabs, back_to: .result.active_tab.id}'
+  {"ok":true,"closed":"t2","rem":1,"back_to":"t1"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe tab close --session demo | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"LAST_TAB"}
+
 Handoff and resume transition session state cleanly:
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe handoff --session demo --url http://localhost:5173/login --reason "Sign in required" | jq -c '{ok, state: .result.state, url: .result.url, has_next: (.next | contains("ixprobe resume --session demo"))}'

@@ -246,46 +246,121 @@ let enable_domains st =
        | Error _ as err -> err))
 ;;
 
+let fetch_page_targets cdp =
+  match%map Ixprobe_cdp.Client.call cdp ~method_:"Target.getTargets" ~params:(`Assoc []) with
+  | Error (`Timeout msg) -> Error (Ixprobe_core.Error_domain.Timeout, "CDP_TIMEOUT", msg)
+  | Error (`Protocol msg) -> Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", msg)
+  | Error (`Target msg) -> Error (Ixprobe_core.Error_domain.Target, "CDP_ERROR", msg)
+  | Ok targets_json ->
+    let infos =
+      match targets_json with
+      | `Assoc fields ->
+        (match assoc_find fields "targetInfos" with
+         | Some (`List infos) ->
+           List.filter_map infos ~f:(function
+             | `Assoc tf ->
+               (match string_field tf "type", string_field tf "targetId" with
+                | Some "page", Some tid ->
+                  let url = string_field tf "url" |> Option.value ~default:"" in
+                  let title = string_field tf "title" |> Option.value ~default:"" in
+                  if String.is_prefix url ~prefix:"devtools://"
+                     || String.is_prefix url ~prefix:"chrome-extension://"
+                  then None
+                  else Some (tid, url, title)
+                | _ -> None)
+             | _ -> None)
+         | _ -> [])
+      | _ -> []
+    in
+    Ok infos
+;;
+
+let attach_to_target st cdp ~target_id =
+  let prev_sid = st.target_session_id in
+  let prev_tid = Ixprobe_cdp.Events.active_target_id st.events in
+  let%bind () =
+    match prev_sid, prev_tid with
+    | Some sid, Some ptid when not (String.equal ptid target_id) ->
+      let%map _ =
+        Ixprobe_cdp.Client.call
+          ~timeout:(Time_float.Span.of_sec 3.)
+          cdp
+          ~method_:"Target.detachFromTarget"
+          ~params:(`Assoc [ "sessionId", `String sid ])
+      in
+      ()
+    | _ -> return ()
+  in
+  match%bind
+    Ixprobe_cdp.Client.call
+      cdp
+      ~method_:"Target.attachToTarget"
+      ~params:(`Assoc [ "targetId", `String target_id; "flatten", `Bool true ])
+  with
+  | Error (`Timeout msg) ->
+    Deferred.return (Error (Ixprobe_core.Error_domain.Timeout, "CDP_TIMEOUT", msg))
+  | Error (`Protocol msg) ->
+    Deferred.return (Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", msg))
+  | Error (`Target msg) ->
+    Deferred.return (Error (Ixprobe_core.Error_domain.Target, "CDP_ERROR", msg))
+  | Ok (`Assoc fields) ->
+    (match string_field fields "sessionId" with
+     | None ->
+       Deferred.return
+         (Error
+            ( Ixprobe_core.Error_domain.Protocol
+            , "CDP_PROTOCOL_ERROR"
+            , "Target.attachToTarget omitted sessionId." ))
+     | Some sid ->
+       st.target_session_id <- Some sid;
+       Ixprobe_cdp.Events.set_active_target_id st.events (Some target_id);
+       Hashtbl.clear st.refs;
+       Ixprobe_cdp.Events.clear_open_dialog st.events;
+       let%bind _ =
+         Ixprobe_cdp.Client.call
+           ~timeout:(Time_float.Span.of_sec 3.)
+           cdp
+           ~method_:"Target.activateTarget"
+           ~params:(`Assoc [ "targetId", `String target_id ])
+       in
+       let%bind _ = enable_domains st in
+       let%map _ = apply_viewport st st.viewport in
+       Ok ())
+  | Ok _ ->
+    Deferred.return
+      (Error
+         ( Ixprobe_core.Error_domain.Protocol
+         , "CDP_PROTOCOL_ERROR"
+         , "Target.attachToTarget returned invalid response." ))
+;;
+
 let attach_target_on_client st cdp ~ws_url =
   st.cdp <- Some cdp;
   let%bind attach_res =
     if String.is_substring ws_url ~substring:"/devtools/page/"
     then (
       st.target_session_id <- None;
-      Deferred.return (Ok ()))
+      Ixprobe_cdp.Events.set_active_target_id st.events None;
+      let%bind _ = enable_domains st in
+      let%map _ = apply_viewport st st.viewport in
+      Ok ())
     else (
-      match%bind
-        Ixprobe_cdp.Client.call cdp ~method_:"Target.getTargets" ~params:(`Assoc [])
-      with
-      | Error (`Timeout msg) -> Deferred.return (Error (Ixprobe_core.Error_domain.Timeout, "CDP_TIMEOUT", msg))
-      | Error (`Protocol msg) -> Deferred.return (Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", msg))
-      | Error (`Target msg) -> Deferred.return (Error (Ixprobe_core.Error_domain.Target, "CDP_ERROR", msg))
-      | Ok targets_json ->
-        let page_targets =
-          match targets_json with
-          | `Assoc fields ->
-            (match assoc_find fields "targetInfos" with
-             | Some (`List infos) ->
-               List.filter_map infos ~f:(function
-                 | `Assoc tf ->
-                   (match string_field tf "type", string_field tf "targetId" with
-                    | Some "page", Some tid ->
-                      let url = string_field tf "url" |> Option.value ~default:"" in
-                      if String.is_prefix url ~prefix:"devtools://"
-                         || String.is_prefix url ~prefix:"chrome-extension://"
-                      then None
-                      else Some (tid, url)
-                    | _ -> None)
-                 | _ -> None)
-             | _ -> [])
-          | _ -> []
-        in
+      let%bind _ =
+        Ixprobe_cdp.Client.call
+          cdp
+          ~method_:"Target.setDiscoverTargets"
+          ~params:(`Assoc [ "discover", `Bool true ])
+      in
+      match%bind fetch_page_targets cdp with
+      | Error _ as err -> Deferred.return err
+      | Ok page_targets ->
+        Ixprobe_cdp.Events.sync_tabs st.events page_targets;
         let%bind target_id_res =
           match
-            List.find page_targets ~f:(fun (_, u) -> not (String.equal u "about:blank"))
+            List.find page_targets ~f:(fun (_, u, _) -> not (String.equal u "about:blank"))
             |> Option.first_some (List.hd page_targets)
           with
-          | Some (tid, _) -> Deferred.return (Ok tid)
+          | Some (tid, _, _) -> Deferred.return (Ok tid)
           | None ->
             (match%map
                Ixprobe_cdp.Client.call
@@ -295,45 +370,38 @@ let attach_target_on_client st cdp ~ws_url =
              with
              | Ok (`Assoc fields) ->
                (match string_field fields "targetId" with
-                | Some tid -> Ok tid
-                | None -> Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", "Target.createTarget omitted targetId."))
-             | Ok _ -> Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", "Target.createTarget returned invalid response.")
+                | Some tid ->
+                  ignore
+                    (Ixprobe_cdp.Events.upsert_tab
+                       st.events
+                       ~target_id:tid
+                       ~url:"about:blank"
+                       ~title:""
+                       ~record_seq:false
+                     : Ixprobe_cdp.Events.tab_entry);
+                  Ok tid
+                | None ->
+                  Error
+                    ( Ixprobe_core.Error_domain.Protocol
+                    , "CDP_PROTOCOL_ERROR"
+                    , "Target.createTarget omitted targetId." ))
+             | Ok _ ->
+               Error
+                 ( Ixprobe_core.Error_domain.Protocol
+                 , "CDP_PROTOCOL_ERROR"
+                 , "Target.createTarget returned invalid response." )
              | Error (`Timeout msg) -> Error (Ixprobe_core.Error_domain.Timeout, "CDP_TIMEOUT", msg)
              | Error (`Protocol msg) -> Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", msg)
              | Error (`Target msg) -> Error (Ixprobe_core.Error_domain.Target, "CDP_ERROR", msg))
         in
         (match target_id_res with
          | Error _ as err -> Deferred.return err
-         | Ok target_id ->
-           (match%map
-              Ixprobe_cdp.Client.call
-                cdp
-                ~method_:"Target.attachToTarget"
-                ~params:
-                  (`Assoc
-                    [ "targetId", `String target_id; "flatten", `Bool true ])
-            with
-            | Ok (`Assoc fields) ->
-              (match string_field fields "sessionId" with
-               | Some sid ->
-                 st.target_session_id <- Some sid;
-                 Ok ()
-               | None ->
-                 Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", "Target.attachToTarget omitted sessionId."))
-            | Ok _ -> Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", "Target.attachToTarget returned invalid response.")
-            | Error (`Timeout msg) -> Error (Ixprobe_core.Error_domain.Timeout, "CDP_TIMEOUT", msg)
-            | Error (`Protocol msg) -> Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", msg)
-            | Error (`Target msg) -> Error (Ixprobe_core.Error_domain.Target, "CDP_ERROR", msg))))
+         | Ok target_id -> attach_to_target st cdp ~target_id))
   in
   match attach_res with
   | Error _ as err -> Deferred.return err
   | Ok () ->
-    let%bind () =
-      match%map enable_domains st with
-      | Ok () -> ()
-      | Error _ -> ()
-    in
-    let%bind () =
+    let%map () =
       let dl_dir = Paths.downloads_dir ~slug:st.config.slug in
       (match Or_error.try_with (fun () -> Core_unix.mkdir_p ~perm:0o700 dl_dir) with
        | Error _ -> return ()
@@ -351,7 +419,6 @@ let attach_target_on_client st cdp ~ws_url =
          in
          ())
     in
-    let%map _ = apply_viewport st st.viewport in
     Ok ()
 ;;
 
@@ -361,6 +428,7 @@ let stop_browser st =
   st.target_session_id <- None;
   Hashtbl.clear st.refs;
   Ixprobe_cdp.Events.clear_open_dialog st.events;
+  Ixprobe_cdp.Events.clear_tabs st.events;
   match st.browser with
   | None ->
     (match cdp with
@@ -1493,7 +1561,8 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
   let dialog_blocked =
     match req with
     | Ping | Host_status | Host_shutdown | Status | Dialog _ | Console _
-    | Network { js = None; _ } | Downloads _ | Close _ | Handoff _ | Resume _ | Render _ -> false
+    | Network { js = None; _ } | Downloads _ | Tabs | Tab_switch _ | Tab_new _
+    | Tab_close _ | Close _ | Handoff _ | Resume _ | Render _ -> false
     | Open _ | Reload | Resize _ | Snapshot _ | Inspect _ | Click _ | Fill _
     | Upload _ | Press _ | Scroll _ | Eval _ | Check | Screenshot _
     | Network { js = Some _; _ } -> true
@@ -2408,6 +2477,214 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                       [ "prompt_text", `String t ])
                   else [])
                ())))
+  | Tabs ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       (match st.cdp with
+        | None ->
+          err Ixprobe_core.Error_domain.Environment "BROWSER_NOT_CONNECTED" "No active browser connection."
+        | Some cdp ->
+          let%bind () =
+            match%map fetch_page_targets cdp with
+            | Ok infos -> Ixprobe_cdp.Events.sync_tabs st.events infos
+            | Error _ -> ()
+          in
+          let tabs = Ixprobe_cdp.Events.tabs_list st.events in
+          let active_id =
+            List.find_map tabs ~f:(fun tab ->
+              if Option.equal String.equal (Ixprobe_cdp.Events.active_target_id st.events) (Some tab.target_id)
+              then Some tab.id
+              else None)
+          in
+          Deferred.return
+            (Ixprobe_core.Envelope.success
+               ~result:
+                 (`Assoc
+                   [ "count", `Int (List.length tabs)
+                   ; ( "active_tab"
+                     , Option.value_map active_id ~default:`Null ~f:(fun id -> `String id) )
+                   ; ( "tabs"
+                     , `List (List.map tabs ~f:(Ixprobe_cdp.Events.tab_to_yojson st.events)) )
+                   ])
+               ())))
+  | Tab_switch { target } ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       (match st.cdp with
+        | None ->
+          err Ixprobe_core.Error_domain.Environment "BROWSER_NOT_CONNECTED" "No active browser connection."
+        | Some cdp ->
+          let%bind () =
+            match%map fetch_page_targets cdp with
+            | Ok infos -> Ixprobe_cdp.Events.sync_tabs st.events infos
+            | Error _ -> ()
+          in
+          (match Ixprobe_cdp.Events.find_tab st.events target with
+           | None ->
+             err
+               ~next:(sprintf "ixprobe tabs --session %s" slug_s)
+               Ixprobe_core.Error_domain.Contract
+               "UNKNOWN_TAB_ID"
+               (sprintf "Unknown tab %S." target)
+           | Some tab ->
+             let prev_url = Ixprobe_cdp.Events.current_url st.events in
+             let since_seq = Ixprobe_cdp.Events.seq st.events in
+             (match%bind attach_to_target st cdp ~target_id:tab.target_id with
+              | Error (d, c, m) -> err d c m
+              | Ok () ->
+                let%bind () = settle_page ~max_wait_ms:1500 st in
+                action_envelope
+                  st
+                  ~action:"tab_switch"
+                  ~prev_url
+                  ~since_seq
+                  ~extra:
+                    [ "tab", Ixprobe_cdp.Events.tab_to_yojson st.events tab ]
+                  ()))))
+  | Tab_new { url } ->
+    let target_url = Option.value url ~default:"about:blank" in
+    if not
+         (String.is_prefix target_url ~prefix:"http://"
+          || String.is_prefix target_url ~prefix:"https://"
+          || String.is_prefix target_url ~prefix:"about:")
+    then
+      err
+        Ixprobe_core.Error_domain.Contract
+        "INVALID_URL"
+        "URL must use http://, https://, or about:blank."
+    else (
+      match%bind ensure_browser st with
+      | Error (d, c, m) -> err d c m
+      | Ok () ->
+        (match st.cdp with
+         | None ->
+           err Ixprobe_core.Error_domain.Environment "BROWSER_NOT_CONNECTED" "No active browser connection."
+         | Some cdp ->
+           let prev_url = Ixprobe_cdp.Events.current_url st.events in
+           let since_seq = Ixprobe_cdp.Events.seq st.events in
+           (match%bind
+              Ixprobe_cdp.Client.call
+                cdp
+                ~method_:"Target.createTarget"
+                ~params:(`Assoc [ "url", `String target_url ])
+            with
+            | Error (`Timeout msg) -> err Ixprobe_core.Error_domain.Timeout "CDP_TIMEOUT" msg
+            | Error (`Protocol msg) -> err Ixprobe_core.Error_domain.Protocol "CDP_PROTOCOL_ERROR" msg
+            | Error (`Target msg) -> err Ixprobe_core.Error_domain.Target "CDP_ERROR" msg
+            | Ok (`Assoc fields) ->
+              (match string_field fields "targetId" with
+               | None ->
+                 err
+                   Ixprobe_core.Error_domain.Protocol
+                   "CDP_PROTOCOL_ERROR"
+                   "Target.createTarget omitted targetId."
+               | Some tid ->
+                 let tab =
+                   Ixprobe_cdp.Events.upsert_tab
+                     st.events
+                     ~target_id:tid
+                     ~url:target_url
+                     ~title:""
+                     ~record_seq:false
+                 in
+                 (match%bind attach_to_target st cdp ~target_id:tid with
+                  | Error (d, c, m) -> err d c m
+                  | Ok () ->
+                    let%bind () =
+                      if String.equal target_url "about:blank"
+                      then return ()
+                      else settle_page st
+                    in
+                    let%bind live_url, live_title = current_url_and_title st in
+                    tab.url <- live_url;
+                    tab.title <- live_title;
+                    action_envelope
+                      st
+                      ~action:"tab_new"
+                      ~prev_url
+                      ~since_seq
+                      ~extra:[ "tab", Ixprobe_cdp.Events.tab_to_yojson st.events tab ]
+                      ()))
+            | Ok _ ->
+              err
+                Ixprobe_core.Error_domain.Protocol
+                "CDP_PROTOCOL_ERROR"
+                "Unexpected Target.createTarget response.")))
+  | Tab_close { target } ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       (match st.cdp with
+        | None ->
+          err Ixprobe_core.Error_domain.Environment "BROWSER_NOT_CONNECTED" "No active browser connection."
+        | Some cdp ->
+          let%bind () =
+            match%map fetch_page_targets cdp with
+            | Ok infos -> Ixprobe_cdp.Events.sync_tabs st.events infos
+            | Error _ -> ()
+          in
+          let tabs = Ixprobe_cdp.Events.tabs_list st.events in
+          let target_tab_opt =
+            match target with
+            | Some tid -> Ixprobe_cdp.Events.find_tab st.events tid
+            | None ->
+              Option.bind (Ixprobe_cdp.Events.active_target_id st.events) ~f:(fun tid ->
+                Ixprobe_cdp.Events.find_tab st.events tid)
+          in
+          (match target_tab_opt with
+           | None ->
+             err
+               ~next:(sprintf "ixprobe tabs --session %s" slug_s)
+               Ixprobe_core.Error_domain.Contract
+               "UNKNOWN_TAB_ID"
+               "Requested tab was not found."
+           | Some tab ->
+             if List.length tabs <= 1
+             then
+               err
+                 ~next:(sprintf "ixprobe close --session %s" slug_s)
+                 Ixprobe_core.Error_domain.Contract
+                 "LAST_TAB"
+                 "Cannot close the last open tab; use `ixprobe close` to close the session."
+             else (
+               let closing_active =
+                 Option.equal
+                   String.equal
+                   (Ixprobe_cdp.Events.active_target_id st.events)
+                   (Some tab.target_id)
+               in
+               let%bind _ =
+                 Ixprobe_cdp.Client.call
+                   cdp
+                   ~method_:"Target.closeTarget"
+                   ~params:(`Assoc [ "targetId", `String tab.target_id ])
+               in
+               Ixprobe_cdp.Events.remove_tab st.events ~target_id:tab.target_id;
+               let remaining = Ixprobe_cdp.Events.tabs_list st.events in
+               let%bind switched_to =
+                 if not closing_active
+                 then Deferred.return None
+                 else (
+                   match List.last remaining with
+                   | None -> Deferred.return None
+                   | Some next_tab ->
+                     (match%map attach_to_target st cdp ~target_id:next_tab.target_id with
+                      | Ok () -> Some next_tab
+                      | Error _ -> None))
+               in
+               Deferred.return
+                 (Ixprobe_core.Envelope.success
+                    ~result:
+                      (`Assoc
+                        (List.filter_opt
+                           [ Some ("closed_tab", `String tab.id)
+                           ; Some ("remaining_tabs", `Int (List.length remaining))
+                           ; Option.map switched_to ~f:(fun nt ->
+                               "active_tab", Ixprobe_cdp.Events.tab_to_yojson st.events nt)
+                           ]))
+                    ())))))
   | Eval { js } ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m
