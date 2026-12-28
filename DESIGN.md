@@ -180,7 +180,7 @@ Commands:
 - `ixprobe check [--session S]`
 - `ixprobe console [--session S] [--level error|warn|all] [--since-last] [--limit N]`
 - `ixprobe network [--session S] [--failed] [--since-last] [--limit N]`
-- `ixprobe downloads [--session S] [--since-last] [--wait] [--timeout-ms MS] [--limit N] [--out PATH]` — lists files downloaded into `<session>/downloads/`, optionally waits for active or incoming downloads to complete, and optionally copies the latest completed file to `--out`.
+- `ixprobe downloads [--session S] [--id ID] [--cancel ID] [--since-last] [--wait] [--count N] [--timeout-ms MS] [--limit N] [--out PATH]` — manages files downloaded into `<session>/downloads/` by short session ID (`d1`, `d2`, …) or Chrome `guid`: lists downloads, waits for a specific download or at least `--count N` downloads to complete, copies a specific download (or all completed downloads when `--out` is a directory), or cancels an in-progress download via CDP `Browser.cancelDownload`.
 - `ixprobe screenshot [--session S] [--out PATH] [--full-page] [--selector <ref|css>] [--annotate]`
 - `ixprobe render <url> --rendered-dom PATH --metadata PATH [--raw-response PATH] [--session S] [--headed] [--public-only] [--block-media] [--max-requests N]` — atomic page renderer for pipelines such as `sandwalk` / `swq`: renders in an isolated ephemeral `BrowserContext` (or a temporary tab inside `--session S` when reusing persistent auth cookies), optionally enforces public-IP SSRF checks and blocks `Image`/`Font`/`Media` via CDP `Fetch.enable`, and writes rendered DOM HTML, raw response HTML, and structured metadata JSON.
 - `ixprobe status [--session S]`

@@ -121,11 +121,24 @@ let%expect_test "Protocol request JSON roundtrip" =
     ; Click { target = "e2" }
     ; Upload { target = "#file-input"; files = [ "/tmp/a.txt"; "/tmp/b.txt" ] }
     ; Downloads
-        { since_last = true
+        { id = Some "d1"
+        ; cancel = None
+        ; since_last = true
         ; wait = true
+        ; count = 2
         ; timeout_ms = 5000
         ; limit = 20
         ; out_path = Some "/tmp/out.csv"
+        }
+    ; Downloads
+        { id = None
+        ; cancel = Some "d2"
+        ; since_last = false
+        ; wait = false
+        ; count = 1
+        ; timeout_ms = 15000
+        ; limit = 50
+        ; out_path = None
         }
     ; Screenshot
         { out_path = None
@@ -145,6 +158,7 @@ let%expect_test "Protocol request JSON roundtrip" =
     | Ok _ -> print_endline "bad-session"
     | Error e -> printf "err: %s\n" e);
   [%expect {|
+    ok
     ok
     ok
     ok

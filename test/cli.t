@@ -107,20 +107,43 @@ Upload attaches local files to <input type="file"> and rejects invalid targets/p
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe upload "#file-input" "$PWD/sample.txt" --session demo | jq -c '{ok, action: .result.action, target: .result.target, count: .result.count}'
   {"ok":true,"action":"upload","target":"#file-input","count":1}
 
-Downloads appear in action deltas and can be listed, filtered, and copied via --out:
+Downloads appear in action deltas with short IDs, support multi-file directory export, --id lookup, and --cancel:
 
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click "#download-btn" --session demo | jq -c '{ok, new_dls: .result.delta.new_downloads, name: .result.delta.download_previews[0].filename, state: .result.delta.download_previews[0].state}'
-  {"ok":true,"new_dls":1,"name":"report.csv","state":"completed"}
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click "#download-btn" --session demo | jq -c '{ok, new_dls: .result.delta.new_downloads, id: .result.delta.download_previews[0].id, name: .result.delta.download_previews[0].filename, state: .result.delta.download_previews[0].state}'
+  {"ok":true,"new_dls":1,"id":"d1","name":"report.csv","state":"completed"}
 
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --since-last --out "$PWD/exported.csv" | jq -c '{ok, returned: .result.returned, name: .result.entries[0].filename, saved_ok: (.result.saved_to | endswith("exported.csv"))}'
-  {"ok":true,"returned":1,"name":"report.csv","saved_ok":true}
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --id d1 --out "$PWD/exported.csv" | jq -c '{ok, id: .result.entries[0].id, name: .result.entries[0].filename, saved_ok: (.result.saved_to | endswith("exported.csv"))}'
+  {"ok":true,"id":"d1","name":"report.csv","saved_ok":true}
 
   $ cat "$PWD/exported.csv"
   col1,col2
   1,2
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --since-last | jq -c '{ok, returned: .result.returned}'
+  {"ok":true,"returned":1}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --since-last | jq -c '{ok, returned: .result.returned}'
   {"ok":true,"returned":0}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click "#multi-download-btn" --session demo | jq -c '{ok, new_dls: .result.delta.new_downloads, ids: [.result.delta.download_previews[].id]}'
+  {"ok":true,"new_dls":2,"ids":["d2","d3"]}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --since-last --wait --count 2 --out "$PWD/multi_out/" | jq -c '{ok, returned: .result.returned, saved_count: (.result.saved_files | length)}'
+  {"ok":true,"returned":2,"saved_count":2}
+
+  $ test -s "$PWD/multi_out/part1.csv" && test -s "$PWD/multi_out/part2.csv"
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click "#slow-download-btn" --session demo | jq -c '{ok, id: .result.delta.download_previews[0].id, state: .result.delta.download_previews[0].state}'
+  {"ok":true,"id":"d4","state":"inProgress"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --cancel d4 | jq -c '{ok, id: .result.id, state: .result.state, canceled: .result.canceled}'
+  {"ok":true,"id":"d4","state":"canceled","canceled":true}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --id d99 | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"UNKNOWN_DOWNLOAD_ID"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --cancel d4 --out "$PWD/x" | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"CONFLICTING_DOWNLOAD_FLAGS"}
 
 Handoff and resume transition session state cleanly:
 

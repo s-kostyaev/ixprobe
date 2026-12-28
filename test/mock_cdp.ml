@@ -160,6 +160,18 @@ let run ~port_file =
                     let dir = string_field params "downloadPath" in
                     if not (String.is_empty dir) then download_dir := Some dir;
                     send_cdp_result writer ~id (`Assoc [])
+                  | "Browser.cancelDownload" ->
+                    let guid = string_field params "guid" in
+                    send_cdp_event
+                      writer
+                      ~method_:"Browser.downloadProgress"
+                      (`Assoc
+                        [ "guid", `String guid
+                        ; "totalBytes", `Int 100000
+                        ; "receivedBytes", `Int 1024
+                        ; "state", `String "canceled"
+                        ]);
+                    send_cdp_result writer ~id (`Assoc [])
                   | "DOM.setFileInputFiles" ->
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [])
                   | "Page.navigate" ->
@@ -306,6 +318,16 @@ let run ~port_file =
                           Out_channel.write_all (Filename.concat dir "dl-guid-1") ~data:payload);
                         send_cdp_event
                           writer
+                          ?session_id:sid
+                          ~method_:"Page.downloadWillBegin"
+                          (`Assoc
+                            [ "frameId", `String "f1"
+                            ; "guid", `String "dl-guid-1"
+                            ; "url", `String "http://localhost:5173/export/report.csv"
+                            ; "suggestedFilename", `String "report.csv"
+                            ]);
+                        send_cdp_event
+                          writer
                           ~method_:"Browser.downloadWillBegin"
                           (`Assoc
                             [ "frameId", `String "f1"
@@ -321,6 +343,55 @@ let run ~port_file =
                             ; "totalBytes", `Int (String.length payload)
                             ; "receivedBytes", `Int (String.length payload)
                             ; "state", `String "completed"
+                            ]))
+                      else if String.equal !last_clicked_object "obj-multi-dl"
+                      then (
+                        let files =
+                          [ "dl-guid-2", "part1.csv", "a\n1\n"
+                          ; "dl-guid-3", "part2.csv", "b\n2\n"
+                          ]
+                        in
+                        List.iter files ~f:(fun (guid, name, payload) ->
+                          Option.iter !download_dir ~f:(fun dir ->
+                            Core_unix.mkdir_p ~perm:0o700 dir;
+                            Out_channel.write_all (Filename.concat dir guid) ~data:payload);
+                          send_cdp_event
+                            writer
+                            ~method_:"Browser.downloadWillBegin"
+                            (`Assoc
+                              [ "frameId", `String "f1"
+                              ; "guid", `String guid
+                              ; "url", `String ("http://localhost:5173/export/" ^ name)
+                              ; "suggestedFilename", `String name
+                              ]);
+                          send_cdp_event
+                            writer
+                            ~method_:"Browser.downloadProgress"
+                            (`Assoc
+                              [ "guid", `String guid
+                              ; "totalBytes", `Int (String.length payload)
+                              ; "receivedBytes", `Int (String.length payload)
+                              ; "state", `String "completed"
+                              ])))
+                      else if String.equal !last_clicked_object "obj-slow-dl"
+                      then (
+                        send_cdp_event
+                          writer
+                          ~method_:"Browser.downloadWillBegin"
+                          (`Assoc
+                            [ "frameId", `String "f1"
+                            ; "guid", `String "dl-guid-slow"
+                            ; "url", `String "http://localhost:5173/export/huge.bin"
+                            ; "suggestedFilename", `String "huge.bin"
+                            ]);
+                        send_cdp_event
+                          writer
+                          ~method_:"Browser.downloadProgress"
+                          (`Assoc
+                            [ "guid", `String "dl-guid-slow"
+                            ; "totalBytes", `Int 100000
+                            ; "receivedBytes", `Int 1024
+                            ; "state", `String "inProgress"
                             ]))
                       else (
                         send_cdp_event
@@ -360,6 +431,10 @@ let run ~port_file =
                       let oid =
                         if String.is_substring expr ~substring:"#file-input"
                         then Some "obj-file"
+                        else if String.is_substring expr ~substring:"#multi-download-btn"
+                        then Some "obj-multi-dl"
+                        else if String.is_substring expr ~substring:"#slow-download-btn"
+                        then Some "obj-slow-dl"
                         else if String.is_substring expr ~substring:"#download-btn"
                         then Some "obj-dl"
                         else None
