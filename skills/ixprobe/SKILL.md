@@ -72,8 +72,12 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
    ixprobe screenshot [--annotate] [--full-page] [--selector e12] [--session <name>]
    ```
    Read the returned `path` using your image reader (in `ellama`: `read_file`
-   with `mode: "image"`). Test responsive breakpoints with
-   `ixprobe resize 375x812` followed by `ixprobe check` and `ixprobe screenshot`.
+   with `mode: "image"`). Use `--full-page` for short-to-medium pages; on very
+   long or lazy-loaded pages, step through screens with `ixprobe scroll --y 700`
+   (checking `position.scroll_height` and `position.at_bottom`) or capture a
+   specific section with `--selector` so text stays sharp. Test responsive
+   breakpoints with `ixprobe resize 375x812` followed by `ixprobe check` and
+   `ixprobe screenshot`.
 
 7. **Clean up when finished** (or let the 15-minute idle watchdog close it):
    ```console

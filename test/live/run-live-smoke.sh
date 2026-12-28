@@ -79,6 +79,8 @@ FILES_HTML = """<!doctype html>
   <div id="upload-result">NONE</div>
   <a id="dl-link" href="/download/hello.txt" download="hello.txt">Download report</a>
   <a id="slow-dl-link" href="/download/slow.bin" download="slow.bin">Download huge</a>
+  <div style="height: 2200px;">Tall spacer</div>
+  <div id="bottom-marker">BOTTOM</div>
   <script>
     async function showFiles(input) {
       const parts = [];
@@ -273,6 +275,21 @@ printf '%s\n' "$cancel_json" | jq -e '
   and .result.id == "'"$slow_id"'"
   and .result.canceled == true
   and .result.state == "canceled"
+' >/dev/null
+
+sc_mid=$("$BIN" scroll --y 600 --session live-files)
+printf '%s\n' "$sc_mid" | jq -e '
+  .ok == true
+  and .result.position.y >= 500
+  and .result.position.scroll_height > 2000
+  and .result.position.at_top == false
+  and .result.position.at_bottom == false
+' >/dev/null
+sc_end=$("$BIN" scroll --y 5000 --session live-files)
+printf '%s\n' "$sc_end" | jq -e '
+  .ok == true
+  and .result.position.at_bottom == true
+  and .result.position.y > 1000
 ' >/dev/null
 
 "$BIN" serve >/dev/null
