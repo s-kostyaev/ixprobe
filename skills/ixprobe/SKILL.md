@@ -117,6 +117,14 @@ When you hit a login screen, SSO redirect, MFA prompt, passkey, or human check:
   cookies. If `open` or `resume` hits a `403`, blank page, or challenge in
   headless mode, switch to a visible window on the same persistent profile with
   `ixprobe open "<url>" --headed --session <name>` (or `ixprobe resume --headed --session <name>`).
+- **Infinite & virtualized feeds:** `ixprobe scroll` measures `position`
+  **after** network settle and reports `scroll_height`, `scroll_height_before`,
+  `grew`, and `at_bottom`. On infinite feeds, never loop unconditionally until
+  `at_bottom == true` — always cap iterations (e.g., max N scrolls or K
+  collected items) and avoid `--full-page` screenshots. For virtualized lists
+  (X, Discord, Slack) that recycle off-screen DOM nodes, collect items at each
+  scroll step; if `window` scroll immediately reports `y: 0, at_bottom: true`,
+  pass `--target "<scroll-container>"` to scroll the inner container.
 - **Shadow DOM / Web Components / structured extraction:** on heavy SPAs where
   `snapshot --interactive-only` repeats card links or hides Shadow DOM data,
   use `ixprobe eval '<js>' --session <name>` to extract concise structured JSON

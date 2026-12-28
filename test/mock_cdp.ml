@@ -458,10 +458,20 @@ let run ~port_file =
                         `Assoc
                           [ "x", `Int 0
                           ; "y", `Int 600
+                          ; "scroll_width", `Int 1280
+                          ; "scroll_height", `Int 2400
+                          ]
+                      else if String.is_substring expr ~substring:"scroll_height_before"
+                      then
+                        `Assoc
+                          [ "x", `Int 0
+                          ; "y", `Int 600
                           ; "viewport_width", `Int 1280
                           ; "viewport_height", `Int 800
                           ; "scroll_width", `Int 1280
-                          ; "scroll_height", `Int 2400
+                          ; "scroll_height", `Int 3200
+                          ; "scroll_height_before", `Int 2400
+                          ; "grew", `Bool true
                           ; "at_top", `Bool false
                           ; "at_bottom", `Bool false
                           ; "at_left", `Bool true
