@@ -48,7 +48,30 @@ ixprobe handoff --reason "Sign in to staging app"
 ixprobe resume
 ```
 
-## Build and test
+## Installation
+
+### Homebrew (macOS & Linux, no OCaml required)
+
+```console
+brew install s-kostyaev/tap/ixprobe
+```
+
+### Prebuilt binaries (GitHub Releases, no OCaml required)
+
+Download the archive for your platform (`darwin-arm64` or `linux-x86_64`) from
+[GitHub Releases](https://github.com/s-kostyaev/ixprobe/releases/latest) — the
+binary has zero runtime library dependencies (only system Chrome, Chromium, or
+Brave is needed to drive pages):
+
+```console
+tar -xzf ixprobe-v0.3.1-darwin-arm64.tar.gz
+install -m 755 ixprobe-v0.3.1-darwin-arm64/bin/ixprobe /usr/local/bin/ixprobe
+```
+
+The bundled agent skill is included under `share/ixprobe/skills/ixprobe` (or
+`$(brew --prefix)/share/ixprobe/skills/ixprobe` when installed via Homebrew).
+
+## Build and test (from source)
 
 ```console
 opam install . --deps-only --with-test
