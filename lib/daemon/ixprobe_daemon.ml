@@ -85,12 +85,25 @@ type browser_handle =
   | Handoff of Ixprobe_cdp.Plain_browser.t
   | Attached of string
 
+type frame_entry =
+  { id : string
+  ; frame_id : string
+  ; name : string
+  ; url : string
+  ; is_main : bool
+  }
+
 type state =
   { config : Config.t
   ; profile_dir : string
   ; mutable browser : browser_handle option
   ; mutable cdp : Ixprobe_cdp.Client.t option
   ; mutable target_session_id : string option
+  ; mutable active_frame_id : string option
+  ; mutable active_frame_context_id : int option
+  ; mutable active_frame_label : string
+  ; mutable emulated_color_scheme : string option
+  ; mutable emulated_reduced_motion : string option
   ; mutable headed : bool
   ; mutable viewport : Ixprobe_core.Viewport.t
   ; mutable awaiting_user : bool
@@ -99,6 +112,7 @@ type state =
   ; mutable last_activity : Time_float.t
   ; mutable shutdown_requested : bool
   ; refs : (string, int) Hashtbl.t
+  ; frames : (string, frame_entry) Hashtbl.t
   ; events : Ixprobe_cdp.Events.t
   }
 
@@ -152,13 +166,21 @@ let page_call ?timeout st ~method_ ~params =
      | Error (`Target msg) -> Error (Ixprobe_core.Error_domain.Target, "CDP_ERROR", msg))
 ;;
 
-let eval_value ?(await_promise = true) st expression =
+let eval_value ?(main_frame = false) ?(await_promise = true) st expression =
+  let ctx_field =
+    if main_frame
+    then []
+    else
+      Option.value_map st.active_frame_context_id ~default:[] ~f:(fun cid ->
+        [ "contextId", `Int cid ])
+  in
   let params =
     `Assoc
-      [ "expression", `String expression
-      ; "returnByValue", `Bool true
-      ; "awaitPromise", `Bool await_promise
-      ]
+      ([ "expression", `String expression
+       ; "returnByValue", `Bool true
+       ; "awaitPromise", `Bool await_promise
+       ]
+       @ ctx_field)
   in
   match%map page_call st ~method_:"Runtime.evaluate" ~params with
   | Error _ as err -> err
@@ -195,18 +217,92 @@ let current_url_and_title st =
   then Deferred.return (Ixprobe_cdp.Events.current_url st.events, "")
   else (
     let%bind url =
-      match%map eval_value ~await_promise:false st "location.href" with
+      match%map eval_value ~main_frame:true ~await_promise:false st "location.href" with
       | Ok (`String u) when not (String.is_empty u) ->
         Ixprobe_cdp.Events.set_current_url st.events u;
         u
       | _ -> Ixprobe_cdp.Events.current_url st.events
     in
     let%map title =
-      match%map eval_value ~await_promise:false st "document.title || ''" with
+      match%map eval_value ~main_frame:true ~await_promise:false st "document.title || ''" with
       | Ok (`String t) -> t
       | _ -> ""
     in
     url, title)
+;;
+
+let apply_emulated_media st =
+  let features =
+    List.filter_opt
+      [ Option.map st.emulated_color_scheme ~f:(fun v ->
+          `Assoc [ "name", `String "prefers-color-scheme"; "value", `String v ])
+      ; Option.map st.emulated_reduced_motion ~f:(fun v ->
+          `Assoc [ "name", `String "prefers-reduced-motion"; "value", `String v ])
+      ]
+  in
+  match%map
+    page_call st ~method_:"Emulation.setEmulatedMedia" ~params:(`Assoc [ "features", `List features ])
+  with
+  | Ok _ -> Ok ()
+  | Error _ as err -> err
+;;
+
+let reset_active_frame st =
+  st.active_frame_id <- None;
+  st.active_frame_context_id <- None;
+  st.active_frame_label <- "main";
+  Hashtbl.clear st.frames
+;;
+
+let fetch_frames st =
+  match%map page_call st ~method_:"Page.getFrameTree" ~params:(`Assoc []) with
+  | Error _ as err -> err
+  | Ok (`Assoc fields) ->
+    let rec walk is_root acc = function
+      | `Assoc tree ->
+        let cur =
+          match assoc_find tree "frame" with
+          | Some (`Assoc ff) ->
+            (match string_field ff "id" with
+             | Some fid ->
+               let name = string_field ff "name" |> Option.value ~default:"" in
+               let url = string_field ff "url" |> Option.value ~default:"" in
+               (fid, name, url, is_root) :: acc
+             | None -> acc)
+          | _ -> acc
+        in
+        (match assoc_find tree "childFrames" with
+         | Some (`List children) -> List.fold children ~init:cur ~f:(walk false)
+         | _ -> cur)
+      | _ -> acc
+    in
+    let raw =
+      match assoc_find fields "frameTree" with
+      | Some ft -> List.rev (walk true [] ft)
+      | None -> []
+    in
+    let child_idx = ref 0 in
+    let entries =
+      List.map raw ~f:(fun (frame_id, name, url, is_main) ->
+        let id =
+          if is_main
+          then "main"
+          else (
+            Int.incr child_idx;
+            sprintf "f%d" !child_idx)
+        in
+        { id; frame_id; name; url; is_main })
+    in
+    Hashtbl.clear st.frames;
+    List.iter entries ~f:(fun e ->
+      Hashtbl.set st.frames ~key:e.id ~data:e;
+      Hashtbl.set st.frames ~key:e.frame_id ~data:e);
+    Ok entries
+  | Ok _ ->
+    Error
+      ( Ixprobe_core.Error_domain.Protocol
+      , "CDP_PROTOCOL_ERROR"
+      , "Unexpected Page.getFrameTree response." )
 ;;
 
 let apply_viewport st (vp : Ixprobe_core.Viewport.t) =
@@ -315,6 +411,7 @@ let attach_to_target st cdp ~target_id =
        st.target_session_id <- Some sid;
        Ixprobe_cdp.Events.set_active_target_id st.events (Some target_id);
        Hashtbl.clear st.refs;
+       reset_active_frame st;
        Ixprobe_cdp.Events.clear_open_dialog st.events;
        let%bind _ =
          Ixprobe_cdp.Client.call
@@ -324,6 +421,11 @@ let attach_to_target st cdp ~target_id =
            ~params:(`Assoc [ "targetId", `String target_id ])
        in
        let%bind _ = enable_domains st in
+       let%bind _ =
+         if Option.is_some st.emulated_color_scheme || Option.is_some st.emulated_reduced_motion
+         then apply_emulated_media st
+         else Deferred.return (Ok ())
+       in
        let%map _ = apply_viewport st st.viewport in
        Ok ())
   | Ok _ ->
@@ -427,6 +529,7 @@ let stop_browser st =
   st.cdp <- None;
   st.target_session_id <- None;
   Hashtbl.clear st.refs;
+  reset_active_frame st;
   Ixprobe_cdp.Events.clear_open_dialog st.events;
   Ixprobe_cdp.Events.clear_tabs st.events;
   match st.browser with
@@ -574,7 +677,11 @@ let settle_page ?(max_wait_ms = 4000) st =
             && Ixprobe_cdp.Events.in_progress_downloads_count st.events > 0
           in
           let%bind ready =
-            match%map race_with_dialog st (eval_value ~await_promise:false st "document.readyState") with
+            match%map
+              race_with_dialog
+                st
+                (eval_value ~main_frame:true ~await_promise:false st "document.readyState")
+            with
             | `Dialog _ -> true
             | `Done (Ok (`String "complete")) -> true
             | `Done _ -> false
@@ -647,11 +754,17 @@ let resolve_target_object_id st target =
     let js =
       sprintf "document.querySelector(%s)" (Yojson.Safe.to_string (`String target))
     in
+    let ctx_field =
+      Option.value_map st.active_frame_context_id ~default:[] ~f:(fun cid ->
+        [ "contextId", `Int cid ])
+    in
     match%map
       page_call
         st
         ~method_:"Runtime.evaluate"
-        ~params:(`Assoc [ "expression", `String js; "returnByValue", `Bool false ])
+        ~params:
+          (`Assoc
+            ([ "expression", `String js; "returnByValue", `Bool false ] @ ctx_field))
     with
     | Error _ as err -> err
     | Ok (`Assoc fields) ->
@@ -701,6 +814,49 @@ let call_function_on ~object_id ?(args = []) ?(return_by_value = true) st fn_dec
   | Ok other -> Ok other
 ;;
 
+let frame_viewport_offset st =
+  match st.active_frame_id with
+  | None -> Deferred.return (0., 0.)
+  | Some fid ->
+    (match%bind
+       page_call st ~method_:"DOM.getFrameOwner" ~params:(`Assoc [ "frameId", `String fid ])
+     with
+     | Ok (`Assoc fields) ->
+       (match assoc_find fields "backendNodeId" with
+        | Some (`Int bid) ->
+          (match%bind
+             page_call
+               st
+               ~method_:"DOM.resolveNode"
+               ~params:(`Assoc [ "backendNodeId", `Int bid ])
+           with
+           | Ok (`Assoc rf) ->
+             (match assoc_find rf "object" with
+              | Some (`Assoc obj) ->
+                (match string_field obj "objectId" with
+                 | Some oid ->
+                   let fn =
+                     {|function() {
+                       const r = this.getBoundingClientRect();
+                       const cs = getComputedStyle(this);
+                       return {
+                         ox: r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0),
+                         oy: r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0)
+                       };
+                     }|}
+                   in
+                   (match%map call_function_on ~object_id:oid st fn with
+                    | Ok (`Assoc of_) ->
+                      ( float_field of_ "ox" |> Option.value ~default:0.
+                      , float_field of_ "oy" |> Option.value ~default:0. )
+                    | _ -> 0., 0.)
+                 | None -> Deferred.return (0., 0.))
+              | _ -> Deferred.return (0., 0.))
+           | _ -> Deferred.return (0., 0.))
+        | _ -> Deferred.return (0., 0.))
+     | _ -> Deferred.return (0., 0.))
+;;
+
 let element_center st ~object_id =
   let fn =
     {|function() {
@@ -709,17 +865,28 @@ let element_center st ~object_id =
       return {x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height};
     }|}
   in
-  match%map call_function_on ~object_id st fn with
-  | Error _ as err -> err
+  match%bind call_function_on ~object_id st fn with
+  | Error _ as err -> Deferred.return err
   | Ok (`Assoc fields) ->
     (match float_field fields "x", float_field fields "y", float_field fields "width", float_field fields "height" with
-     | Some x, Some y, Some w, Some h when Float.(w > 0. && h > 0.) -> Ok (x, y)
+     | Some x, Some y, Some w, Some h when Float.(w > 0. && h > 0.) ->
+       let%map ox, oy = frame_viewport_offset st in
+       Ok (x +. ox, y +. oy)
      | Some _, Some _, Some _, Some _ ->
-       Error (Ixprobe_core.Error_domain.Target, "ELEMENT_NOT_VISIBLE", "Target element has zero width or height.")
+       Deferred.return
+         (Error
+            ( Ixprobe_core.Error_domain.Target
+            , "ELEMENT_NOT_VISIBLE"
+            , "Target element has zero width or height." ))
      | _ ->
-       Error (Ixprobe_core.Error_domain.Target, "ELEMENT_NOT_VISIBLE", "Could not compute target element geometry."))
+       Deferred.return
+         (Error
+            ( Ixprobe_core.Error_domain.Target
+            , "ELEMENT_NOT_VISIBLE"
+            , "Could not compute target element geometry." )))
   | Ok _ ->
-    Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", "Unexpected geometry response.")
+    Deferred.return
+      (Error (Ixprobe_core.Error_domain.Protocol, "CDP_PROTOCOL_ERROR", "Unexpected geometry response."))
 ;;
 
 let dispatch_click st ~x ~y =
@@ -1562,10 +1729,11 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
     match req with
     | Ping | Host_status | Host_shutdown | Status | Dialog _ | Console _
     | Network { js = None; _ } | Downloads _ | Tabs | Tab_switch _ | Tab_new _
-    | Tab_close _ | Close _ | Handoff _ | Resume _ | Render _ -> false
-    | Open _ | Reload | Resize _ | Snapshot _ | Inspect _ | Click _ | Fill _
-    | Upload _ | Press _ | Scroll _ | Eval _ | Check | Screenshot _
-    | Network { js = Some _; _ } -> true
+    | Tab_close _ | Frames | Frame_switch _ | Emulate _ | Close _ | Handoff _
+    | Resume _ | Render _ -> false
+    | Open _ | Reload | Resize _ | Snapshot _ | Inspect _ | Click _ | Hover _
+    | Fill _ | Upload _ | Press _ | Scroll _ | Wait _ | Eval _ | Check
+    | Screenshot _ | Network { js = Some _; _ } -> true
   in
   match if dialog_blocked then check_no_open_dialog st else Ok () with
   | Error (d, c, m, next) -> err ?next d c m
@@ -1660,6 +1828,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
         let prev_url = Ixprobe_cdp.Events.current_url st.events in
         let since_seq = Ixprobe_cdp.Events.seq st.events in
         Hashtbl.clear st.refs;
+        reset_active_frame st;
         (match%bind
            race_with_dialog
              st
@@ -1705,6 +1874,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
        let prev_url = Ixprobe_cdp.Events.current_url st.events in
        let since_seq = Ixprobe_cdp.Events.seq st.events in
        Hashtbl.clear st.refs;
+       reset_active_frame st;
        (match%bind
           race_with_dialog st (page_call st ~method_:"Page.reload" ~params:(`Assoc []))
         with
@@ -1931,7 +2101,12 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m
      | Ok () ->
-       (match%bind page_call st ~method_:"Accessibility.getFullAXTree" ~params:(`Assoc []) with
+       let ax_params =
+         `Assoc
+           (Option.value_map st.active_frame_id ~default:[] ~f:(fun fid ->
+              [ "frameId", `String fid ]))
+       in
+       (match%bind page_call st ~method_:"Accessibility.getFullAXTree" ~params:ax_params with
         | Error (d, c, m) -> err d c m
         | Ok (`Assoc fields) ->
           let nodes = assoc_find fields "nodes" |> Option.value ~default:(`List []) in
@@ -2104,6 +2279,42 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                   ~since_seq
                   ~extra:[ "target", `String target ]
                   ()))))
+  | Hover { target } ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       let prev_url = Ixprobe_cdp.Events.current_url st.events in
+       let since_seq = Ixprobe_cdp.Events.seq st.events in
+       (match%bind resolve_target_object_id st target with
+        | Error (d, c, m) ->
+          let next =
+            if is_ref_token target
+            then Some (sprintf "ixprobe snapshot --session %s" slug_s)
+            else None
+          in
+          err ?next d c m
+        | Ok (object_id, _) ->
+          (match%bind element_center st ~object_id with
+           | Error (d, c, m) -> err d c m
+           | Ok (x, y) ->
+             let move =
+               `Assoc
+                 [ "type", `String "mouseMoved"
+                 ; "x", `Float x
+                 ; "y", `Float y
+                 ]
+             in
+             (match%bind page_call st ~method_:"Input.dispatchMouseEvent" ~params:move with
+              | Error (d, c, m) -> err d c m
+              | Ok _ ->
+                let%bind () = settle_page st in
+                action_envelope
+                  st
+                  ~action:"hover"
+                  ~prev_url
+                  ~since_seq
+                  ~extra:[ "target", `String target ]
+                  ()))))
   | Fill { target; value } ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m
@@ -2123,11 +2334,38 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
             {|function(val) {
               this.scrollIntoView({block: "center", inline: "center", behavior: "instant"});
               this.focus();
+              if (this.tagName === "SELECT") {
+                const opts = Array.from(this.options || []);
+                let chosen = opts.find(o => o.value === val);
+                if (!chosen) chosen = opts.find(o => (o.textContent || "").trim() === val);
+                if (!chosen) {
+                  const low = val.trim().toLowerCase();
+                  chosen = opts.find(o => (o.textContent || "").trim().toLowerCase() === low);
+                }
+                if (!chosen) return { ok: false, error: "No <option> matched value or label: " + val };
+                const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+                if (desc && desc.set) desc.set.call(this, chosen.value);
+                else this.value = chosen.value;
+                this.dispatchEvent(new Event("input", {bubbles: true}));
+                this.dispatchEvent(new Event("change", {bubbles: true}));
+                return { ok: true, selected_value: chosen.value, selected_label: (chosen.textContent || "").trim() };
+              }
+              if (this.tagName === "INPUT" && ((this.type || "").toLowerCase() === "checkbox" || (this.type || "").toLowerCase() === "radio")) {
+                const low = val.trim().toLowerCase();
+                let want = null;
+                if (["true", "1", "yes", "on", "checked"].includes(low)) want = true;
+                else if (["false", "0", "no", "off", "unchecked"].includes(low)) want = false;
+                if (want === null) return { ok: false, error: "Checkbox/radio value must be true/false (or checked/unchecked)." };
+                const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked");
+                if (desc && desc.set) desc.set.call(this, want);
+                else this.checked = want;
+                this.dispatchEvent(new Event("input", {bubbles: true}));
+                this.dispatchEvent(new Event("change", {bubbles: true}));
+                return { ok: true, checked: !!this.checked };
+              }
               const proto = this.tagName === "TEXTAREA"
                 ? HTMLTextAreaElement.prototype
-                : this.tagName === "SELECT"
-                  ? HTMLSelectElement.prototype
-                  : HTMLInputElement.prototype;
+                : HTMLInputElement.prototype;
               const desc = Object.getOwnPropertyDescriptor(proto, "value");
               if (desc && desc.set) {
                 desc.set.call(this, val);
@@ -2136,7 +2374,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
               }
               this.dispatchEvent(new Event("input", {bubbles: true}));
               this.dispatchEvent(new Event("change", {bubbles: true}));
-              return true;
+              return { ok: true };
             }|}
           in
           (match%bind
@@ -2147,6 +2385,9 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                fill_fn
            with
            | Error (d, c, m) -> err d c m
+           | Ok (`Assoc rf) when Option.equal Bool.equal (bool_field rf "ok") (Some false) ->
+             let msg = string_field rf "error" |> Option.value ~default:"Fill rejected value." in
+             err Ixprobe_core.Error_domain.Contract "INVALID_FILL_VALUE" msg
            | Ok _ ->
              let%bind () = settle_page st in
              action_envelope
@@ -2423,6 +2664,220 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
             ~since_seq
             ~extra:[ "position", pos ]
             ()))
+  | Wait { selector; text; gone; url_contains; timeout_ms } ->
+    if Option.is_none selector
+       && Option.is_none text
+       && Option.is_none gone
+       && Option.is_none url_contains
+    then
+      err
+        Ixprobe_core.Error_domain.Contract
+        "MISSING_WAIT_CONDITION"
+        "Specify at least one of --selector, --text, --gone, or --url-contains."
+    else (
+      match%bind ensure_browser st with
+      | Error (d, c, m) -> err d c m
+      | Ok () ->
+        let timeout_ms = Int.clamp_exn timeout_ms ~min:100 ~max:120000 in
+        let prev_url = Ixprobe_cdp.Events.current_url st.events in
+        let since_seq = Ixprobe_cdp.Events.seq st.events in
+        let start = Time_float.now () in
+        let deadline =
+          Time_float.add start (Time_float.Span.of_ms (Float.of_int timeout_ms))
+        in
+        let check_js =
+          let opt_json = function
+            | None -> "null"
+            | Some s -> Yojson.Safe.to_string (`String s)
+          in
+          sprintf
+            {|(() => {
+              const sel = %s;
+              const txt = %s;
+              const gone = %s;
+              const urlSub = %s;
+              if (sel !== null && !document.querySelector(sel)) return false;
+              if (gone !== null) {
+                const el = document.querySelector(gone);
+                if (el) {
+                  const cs = getComputedStyle(el);
+                  if (cs.display !== "none" && cs.visibility !== "hidden") return false;
+                }
+              }
+              if (txt !== null) {
+                const bodyText = document.body ? (document.body.innerText || "") : "";
+                if (!bodyText.includes(txt)) return false;
+              }
+              if (urlSub !== null && !location.href.includes(urlSub)) return false;
+              return true;
+            })()|}
+            (opt_json selector)
+            (opt_json text)
+            (opt_json gone)
+            (opt_json url_contains)
+        in
+        let rec poll () =
+          match check_no_open_dialog st with
+          | Error (d, c, m, next) -> err ?next d c m
+          | Ok () ->
+            (match%bind eval_value ~await_promise:false st check_js with
+             | Ok (`Bool true) ->
+               let elapsed_ms =
+                 Time_float.Span.to_ms (Time_float.diff (Time_float.now ()) start)
+                 |> Float.iround_nearest_exn
+               in
+               action_envelope
+                 st
+                 ~action:"wait"
+                 ~prev_url
+                 ~since_seq
+                 ~extra:[ "matched", `Bool true; "elapsed_ms", `Int elapsed_ms ]
+                 ()
+             | _ ->
+               if Time_float.( >= ) (Time_float.now ()) deadline
+               then
+                 err
+                   Ixprobe_core.Error_domain.Timeout
+                   "WAIT_TIMEOUT"
+                   (sprintf "Wait condition was not satisfied within %d ms." timeout_ms)
+               else (
+                 let%bind () = Clock.after (Time_float.Span.of_ms 100.) in
+                 poll ()))
+        in
+        poll ())
+  | Frames ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       (match%bind fetch_frames st with
+        | Error (d, c, m) -> err d c m
+        | Ok entries ->
+          let to_json (f : frame_entry) =
+            let active =
+              match st.active_frame_id with
+              | None -> f.is_main
+              | Some fid -> String.equal fid f.frame_id
+            in
+            `Assoc
+              [ "id", `String f.id
+              ; "frame_id", `String f.frame_id
+              ; "name", `String f.name
+              ; "url", `String f.url
+              ; "is_main", `Bool f.is_main
+              ; "active", `Bool active
+              ]
+          in
+          Deferred.return
+            (Ixprobe_core.Envelope.success
+               ~result:
+                 (`Assoc
+                   [ "count", `Int (List.length entries)
+                   ; "active_frame", `String st.active_frame_label
+                   ; "frames", `List (List.map entries ~f:to_json)
+                   ])
+               ())))
+  | Frame_switch { target } ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       let trimmed = String.strip target in
+       if String.Caseless.equal trimmed "main" || String.Caseless.equal trimmed "top"
+       then (
+         reset_active_frame st;
+         Hashtbl.clear st.refs;
+         Deferred.return
+           (Ixprobe_core.Envelope.success
+              ~result:(`Assoc [ "active_frame", `String "main"; "is_main", `Bool true ])
+              ()))
+       else (
+         match%bind fetch_frames st with
+         | Error (d, c, m) -> err d c m
+         | Ok _ ->
+           (match Hashtbl.find st.frames trimmed with
+            | None ->
+              err
+                ~next:(sprintf "ixprobe frames --session %s" slug_s)
+                Ixprobe_core.Error_domain.Contract
+                "UNKNOWN_FRAME_ID"
+                (sprintf "Unknown frame %S." target)
+            | Some entry ->
+              if entry.is_main
+              then (
+                reset_active_frame st;
+                Hashtbl.clear st.refs;
+                Deferred.return
+                  (Ixprobe_core.Envelope.success
+                     ~result:
+                       (`Assoc
+                         [ "active_frame", `String "main"
+                         ; "frame_id", `String entry.frame_id
+                         ; "is_main", `Bool true
+                         ])
+                     ()))
+              else (
+                match%bind
+                  page_call
+                    st
+                    ~method_:"Page.createIsolatedWorld"
+                    ~params:
+                      (`Assoc
+                        [ "frameId", `String entry.frame_id
+                        ; "worldName", `String "ixprobe"
+                        ; "grantUniveralAccess", `Bool true
+                        ])
+                with
+                | Error (d, c, m) -> err d c m
+                | Ok (`Assoc wf) ->
+                  (match int_field wf "executionContextId" with
+                   | None ->
+                     err
+                       Ixprobe_core.Error_domain.Protocol
+                       "CDP_PROTOCOL_ERROR"
+                       "Page.createIsolatedWorld omitted executionContextId."
+                   | Some cid ->
+                     st.active_frame_id <- Some entry.frame_id;
+                     st.active_frame_context_id <- Some cid;
+                     st.active_frame_label <- entry.id;
+                     Hashtbl.clear st.refs;
+                     Deferred.return
+                       (Ixprobe_core.Envelope.success
+                          ~result:
+                            (`Assoc
+                              [ "active_frame", `String entry.id
+                              ; "frame_id", `String entry.frame_id
+                              ; "name", `String entry.name
+                              ; "url", `String entry.url
+                              ; "is_main", `Bool false
+                              ])
+                          ()))
+                | Ok _ ->
+                  err
+                    Ixprobe_core.Error_domain.Protocol
+                    "CDP_PROTOCOL_ERROR"
+                    "Unexpected Page.createIsolatedWorld response."))))
+  | Emulate { color_scheme; reduced_motion } ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       Option.iter color_scheme ~f:(fun cs ->
+         st.emulated_color_scheme <-
+           if String.Caseless.equal cs "auto" then None else Some cs);
+       Option.iter reduced_motion ~f:(fun rm ->
+         st.emulated_reduced_motion <-
+           if String.Caseless.equal rm "auto" then None else Some rm);
+       (match%bind apply_emulated_media st with
+        | Error (d, c, m) -> err d c m
+        | Ok () ->
+          Deferred.return
+            (Ixprobe_core.Envelope.success
+               ~result:
+                 (`Assoc
+                   [ ( "color_scheme"
+                     , `String (Option.value st.emulated_color_scheme ~default:"auto") )
+                   ; ( "reduced_motion"
+                     , `String (Option.value st.emulated_reduced_motion ~default:"auto") )
+                   ])
+               ())))
   | Dialog { accept; prompt_text } ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m
@@ -3629,6 +4084,11 @@ let make_state (config : Config.t) =
   ; browser = None
   ; cdp = None
   ; target_session_id = None
+  ; active_frame_id = None
+  ; active_frame_context_id = None
+  ; active_frame_label = "main"
+  ; emulated_color_scheme = None
+  ; emulated_reduced_motion = None
   ; headed = config.initial_headed
   ; viewport = config.viewport
   ; awaiting_user = false
@@ -3637,6 +4097,7 @@ let make_state (config : Config.t) =
   ; last_activity = Time_float.now ()
   ; shutdown_requested = false
   ; refs = String.Table.create ()
+  ; frames = String.Table.create ()
   ; events = Ixprobe_cdp.Events.create ()
   }
 ;;

@@ -37,6 +37,7 @@ module Request = struct
         }
     | Inspect of { target : string }
     | Click of { target : string }
+    | Hover of { target : string }
     | Fill of
         { target : string
         ; value : string
@@ -54,6 +55,13 @@ module Request = struct
         ; y : int
         ; target : string option
         }
+    | Wait of
+        { selector : string option
+        ; text : string option
+        ; gone : string option
+        ; url_contains : string option
+        ; timeout_ms : int
+        }
     | Dialog of
         { accept : bool
         ; prompt_text : string option
@@ -62,6 +70,12 @@ module Request = struct
     | Tab_switch of { target : string }
     | Tab_new of { url : string option }
     | Tab_close of { target : string option }
+    | Frames
+    | Frame_switch of { target : string }
+    | Emulate of
+        { color_scheme : string option
+        ; reduced_motion : string option
+        }
     | Eval of { js : string }
     | Check
     | Console of
@@ -158,6 +172,7 @@ module Request = struct
             ] )
       | Inspect { target } -> "inspect", [ "target", `String target ]
       | Click { target } -> "click", [ "target", `String target ]
+      | Hover { target } -> "hover", [ "target", `String target ]
       | Fill { target; value } ->
         "fill", [ "target", `String target; "value", `String value ]
       | Upload { target; files } ->
@@ -171,6 +186,15 @@ module Request = struct
         ( "scroll"
         , List.filter_opt
             [ Some ("x", `Int x); Some ("y", `Int y); opt_string "target" target ] )
+      | Wait { selector; text; gone; url_contains; timeout_ms } ->
+        ( "wait"
+        , List.filter_opt
+            [ opt_string "selector" selector
+            ; opt_string "text" text
+            ; opt_string "gone" gone
+            ; opt_string "url_contains" url_contains
+            ; Some ("timeout_ms", `Int timeout_ms)
+            ] )
       | Dialog { accept; prompt_text } ->
         ( "dialog"
         , List.filter_opt
@@ -179,6 +203,14 @@ module Request = struct
       | Tab_switch { target } -> "tab_switch", [ "target", `String target ]
       | Tab_new { url } -> "tab_new", List.filter_opt [ opt_string "url" url ]
       | Tab_close { target } -> "tab_close", List.filter_opt [ opt_string "target" target ]
+      | Frames -> "frames", []
+      | Frame_switch { target } -> "frame_switch", [ "target", `String target ]
+      | Emulate { color_scheme; reduced_motion } ->
+        ( "emulate"
+        , List.filter_opt
+            [ opt_string "color_scheme" color_scheme
+            ; opt_string "reduced_motion" reduced_motion
+            ] )
       | Eval { js } -> "eval", [ "js", `String js ]
       | Check -> "check", []
       | Console { level; since_last; limit } ->
@@ -378,6 +410,9 @@ module Request = struct
        | "click" ->
          let%bind target = req_string fields "target" in
          Ok (Click { target })
+       | "hover" ->
+         let%bind target = req_string fields "target" in
+         Ok (Hover { target })
        | "fill" ->
          let%bind target = req_string fields "target" in
          let%bind value = req_string fields "value" in
@@ -408,6 +443,13 @@ module Request = struct
          let%bind y = int_field ~default:0 fields "y" in
          let%bind target = opt_string_field fields "target" in
          Ok (Scroll { x; y; target })
+       | "wait" ->
+         let%bind selector = opt_string_field fields "selector" in
+         let%bind text = opt_string_field fields "text" in
+         let%bind gone = opt_string_field fields "gone" in
+         let%bind url_contains = opt_string_field fields "url_contains" in
+         let%bind timeout_ms = int_field ~default:15000 fields "timeout_ms" in
+         Ok (Wait { selector; text; gone; url_contains; timeout_ms })
        | "dialog" ->
          let%bind accept = bool_field ~default:true fields "accept" in
          let%bind prompt_text = opt_string_field fields "prompt_text" in
@@ -422,6 +464,14 @@ module Request = struct
        | "tab_close" ->
          let%bind target = opt_string_field fields "target" in
          Ok (Tab_close { target })
+       | "frames" -> Ok Frames
+       | "frame_switch" ->
+         let%bind target = req_string fields "target" in
+         Ok (Frame_switch { target })
+       | "emulate" ->
+         let%bind color_scheme = opt_string_field fields "color_scheme" in
+         let%bind reduced_motion = opt_string_field fields "reduced_motion" in
+         Ok (Emulate { color_scheme; reduced_motion })
        | "eval" ->
          let%bind js = req_string fields "js" in
          Ok (Eval { js })

@@ -40,10 +40,12 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
 4. **Interact and read the built-in delta**:
    ```console
    ixprobe click e12 [--session <name>]
-   ixprobe fill e14 "value" [--session <name>]
+   ixprobe hover e12 [--session <name>]
+   ixprobe fill e14 "value" [--session <name>]   # also matches <select> labels & checkbox true/false
    ixprobe upload e15 ./report.pdf [--session <name>]
    ixprobe press Enter --target e14 [--session <name>]
    ixprobe scroll --y 600 [--session <name>]
+   ixprobe wait --selector ".toast" --text "Saved" --gone ".spinner" [--session <name>]
    ```
    Every action returns `url_changed`, `new_console_errors`, `new_page_errors`,
    and `new_failed_requests` (plus `new_downloads` and `download_previews` with
@@ -58,6 +60,9 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
    ixprobe dialog <accept|dismiss> [--prompt-text "text"] [--session <name>]
    ixprobe tabs [--session <name>]
    ixprobe tab <t2 | new [url] | close [t2]> [--session <name>]
+   ixprobe frames [--session <name>]
+   ixprobe frame <f1 | main> [--session <name>]
+   ixprobe emulate --color-scheme dark --reduced-motion reduce [--session <name>]
    ```
    When a click opens a `target="_blank"` link or popup, `delta.new_tabs` and
    `delta.tab_previews` report the new tab ID (`t2`, …); switch to it with
