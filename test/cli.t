@@ -104,8 +104,19 @@ Console and network support --since-last incremental inspection:
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe console --level error --since-last --session demo | jq -c '{ok, returned: .result.returned}'
   {"ok":true,"returned":0}
 
-  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe network --failed --since-last --session demo | jq -c '{ok, returned: .result.returned, status: .result.entries[0].status}'
-  {"ok":true,"returned":1,"status":500}
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe network --failed --since-last --session demo | jq -c '{ok, returned: .result.returned, id: .result.entries[0].id, status: .result.entries[0].status}'
+  {"ok":true,"returned":1,"id":"n2","status":500}
+
+Network --id inspects headers (redacting secrets), request payload, full response body (--out), and --js extraction:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe network --id n2 --out "$PWD/net-body.json" --js 'json.fields' --session demo | jq -c '{ok, id: .result.id, auth: .result.request.headers.Authorization, post: .result.request.post_data, js: .result.js_value, saved_ok: (.result.response.body_path | endswith("net-body.json"))}'
+  {"ok":true,"id":"n2","auth":"[redacted]","post":"{\"email\":\"bad\"}","js":["email","name"],"saved_ok":true}
+
+  $ cat "$PWD/net-body.json"
+  {"error":"validation_failed","fields":["email","name"],"count":2}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe network --id n99 --session demo | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"UNKNOWN_NETWORK_ID"}
 
 Screenshot writes a PNG file with SHA-256 and supports --annotate:
 

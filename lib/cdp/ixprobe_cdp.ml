@@ -170,13 +170,32 @@ module Events = struct
     ; text : string
     }
 
+  type inflight_entry =
+    { url : string
+    ; method_ : string
+    ; status : int
+    ; status_text : string
+    ; mime_type : string
+    ; post_data : string option
+    ; has_post_data : bool
+    ; request_headers : (string * string) list
+    ; response_headers : (string * string) list
+    }
+
   type network_entry =
-    { seq : int
+    { id : string
+    ; request_id : string
+    ; seq : int
     ; url : string
     ; method_ : string
     ; status : int
     ; failed : bool
     ; error_text : string
+    ; mime_type : string
+    ; post_data : string option
+    ; has_post_data : bool
+    ; request_headers : (string * string) list
+    ; response_headers : (string * string) list
     }
 
   type download_entry =
@@ -202,13 +221,16 @@ module Events = struct
 
   type t =
     { mutable next_seq : int
+    ; mutable next_network_id : int
     ; mutable next_download_id : int
     ; console : console_entry Queue.t
     ; network : network_entry Queue.t
+    ; network_by_id : (string, network_entry) Hashtbl.t
+    ; network_by_req_id : (string, network_entry) Hashtbl.t
     ; downloads : download_entry Queue.t
     ; downloads_by_id : (string, download_entry) Hashtbl.t
     ; downloads_by_guid : (string, download_entry) Hashtbl.t
-    ; inflight : (string, string * string * int * string) Hashtbl.t
+    ; inflight : (string, inflight_entry) Hashtbl.t
     ; mutable current_url : string
     ; mutable last_console_seq : int
     ; mutable last_network_seq : int
@@ -224,9 +246,12 @@ module Events = struct
 
   let create () =
     { next_seq = 0
+    ; next_network_id = 0
     ; next_download_id = 0
     ; console = Queue.create ()
     ; network = Queue.create ()
+    ; network_by_id = String.Table.create ()
+    ; network_by_req_id = String.Table.create ()
     ; downloads = Queue.create ()
     ; downloads_by_id = String.Table.create ()
     ; downloads_by_guid = String.Table.create ()
@@ -241,6 +266,42 @@ module Events = struct
     ; dialog_waiters = []
     ; dialog_closed_waiters = []
     }
+  ;;
+
+  let alloc_network_id t =
+    t.next_network_id <- t.next_network_id + 1;
+    sprintf "n%d" t.next_network_id
+  ;;
+
+  let find_network t id_or_req =
+    match Hashtbl.find t.network_by_id id_or_req with
+    | Some _ as hit -> hit
+    | None -> Hashtbl.find t.network_by_req_id id_or_req
+  ;;
+
+  let is_sensitive_header name =
+    match String.lowercase (String.strip name) with
+    | "authorization" | "proxy-authorization" | "cookie" | "set-cookie" -> true
+    | _ -> false
+  ;;
+
+  let parse_headers = function
+    | Some (`Assoc fields) ->
+      List.filter_map fields ~f:(fun (k, v) ->
+        let value =
+          if is_sensitive_header k
+          then "[redacted]"
+          else (
+            match v with
+            | `String s -> Ixprobe_core.Utf8.truncate_bytes s ~max_bytes:400
+            | other -> Ixprobe_core.Utf8.truncate_bytes (Yojson.Safe.to_string other) ~max_bytes:400)
+        in
+        Some (k, value))
+    | _ -> []
+  ;;
+
+  let headers_to_yojson hs =
+    `Assoc (List.map hs ~f:(fun (k, v) -> k, `String v))
   ;;
 
   let open_dialog t = t.open_dialog
@@ -501,7 +562,31 @@ module Events = struct
               | "" -> "GET"
               | m -> m
             in
-            Hashtbl.set t.inflight ~key:req_id ~data:(url, meth, 0, "")
+            let post_data =
+              match assoc_find rf "postData" with
+              | Some (`String s) -> Some s
+              | _ -> None
+            in
+            let has_post_data =
+              match assoc_find rf "hasPostData" with
+              | Some (`Bool b) -> b
+              | _ -> Option.is_some post_data
+            in
+            let request_headers = parse_headers (assoc_find rf "headers") in
+            Hashtbl.set
+              t.inflight
+              ~key:req_id
+              ~data:
+                { url
+                ; method_ = meth
+                ; status = 0
+                ; status_text = ""
+                ; mime_type = ""
+                ; post_data
+                ; has_post_data
+                ; request_headers
+                ; response_headers = []
+                }
           | _ -> ())
        | "Network.responseReceived" ->
          let req_id = string_field fields "requestId" in
@@ -510,32 +595,63 @@ module Events = struct
             let status = int_field rf "status" in
             let url = string_field rf "url" in
             let status_text = string_field rf "statusText" in
-            let prev_url, prev_meth =
-              match Hashtbl.find t.inflight req_id with
-              | Some (u, m, _, _) -> u, m
-              | None -> url, "GET"
+            let mime_type = string_field rf "mimeType" in
+            let response_headers = parse_headers (assoc_find rf "headers") in
+            let prev = Hashtbl.find t.inflight req_id in
+            let final_url =
+              if not (String.is_empty url)
+              then url
+              else Option.value_map prev ~default:"" ~f:(fun p -> p.url)
             in
-            let final_url = if String.is_empty url then prev_url else url in
+            let method_ = Option.value_map prev ~default:"GET" ~f:(fun p -> p.method_) in
+            let post_data = Option.bind prev ~f:(fun p -> p.post_data) in
+            let has_post_data =
+              Option.value_map prev ~default:false ~f:(fun p -> p.has_post_data)
+            in
+            let request_headers =
+              Option.value_map prev ~default:[] ~f:(fun p -> p.request_headers)
+            in
             Hashtbl.set
               t.inflight
               ~key:req_id
-              ~data:(final_url, prev_meth, status, status_text)
+              ~data:
+                { url = final_url
+                ; method_
+                ; status
+                ; status_text
+                ; mime_type
+                ; post_data
+                ; has_post_data
+                ; request_headers
+                ; response_headers
+                }
           | _ -> ())
        | "Network.loadingFinished" ->
          let req_id = string_field fields "requestId" in
          (match Hashtbl.find_and_remove t.inflight req_id with
-          | Some (url, method_, status, status_text) ->
+          | Some info ->
             let seq = next_seq t in
-            let failed = status >= 400 in
-            push_bounded
-              t.network
-              { seq
-              ; url = Ixprobe_core.Utf8.truncate_bytes url ~max_bytes:400
-              ; method_
-              ; status
+            let id = alloc_network_id t in
+            let failed = info.status >= 400 in
+            let entry =
+              { id
+              ; request_id = req_id
+              ; seq
+              ; url = Ixprobe_core.Utf8.truncate_bytes info.url ~max_bytes:400
+              ; method_ = info.method_
+              ; status = info.status
               ; failed
-              ; error_text = if failed then status_text else ""
+              ; error_text = if failed then info.status_text else ""
+              ; mime_type = info.mime_type
+              ; post_data = info.post_data
+              ; has_post_data = info.has_post_data
+              ; request_headers = info.request_headers
+              ; response_headers = info.response_headers
               }
+            in
+            push_bounded t.network entry;
+            Hashtbl.set t.network_by_id ~key:id ~data:entry;
+            Hashtbl.set t.network_by_req_id ~key:req_id ~data:entry
           | None -> ())
        | "Network.loadingFailed" ->
          let req_id = string_field fields "requestId" in
@@ -546,19 +662,30 @@ module Events = struct
            | _ -> false
          in
          (match Hashtbl.find_and_remove t.inflight req_id with
-          | Some (url, method_, status, _) ->
+          | Some info ->
             if not canceled
             then (
               let seq = next_seq t in
-              push_bounded
-                t.network
-                { seq
-                ; url = Ixprobe_core.Utf8.truncate_bytes url ~max_bytes:400
-                ; method_
-                ; status
+              let id = alloc_network_id t in
+              let entry =
+                { id
+                ; request_id = req_id
+                ; seq
+                ; url = Ixprobe_core.Utf8.truncate_bytes info.url ~max_bytes:400
+                ; method_ = info.method_
+                ; status = info.status
                 ; failed = true
                 ; error_text = Ixprobe_core.Utf8.truncate_bytes err ~max_bytes:200
-                })
+                ; mime_type = info.mime_type
+                ; post_data = info.post_data
+                ; has_post_data = info.has_post_data
+                ; request_headers = info.request_headers
+                ; response_headers = info.response_headers
+                }
+              in
+              push_bounded t.network entry;
+              Hashtbl.set t.network_by_id ~key:id ~data:entry;
+              Hashtbl.set t.network_by_req_id ~key:req_id ~data:entry)
           | None -> ())
        | "Browser.downloadWillBegin" | "Page.downloadWillBegin" ->
          let guid = string_field fields "guid" in
@@ -702,7 +829,8 @@ module Events = struct
       then
         failed_reqs :=
           `Assoc
-            [ "method", `String n.method_
+            [ "id", `String n.id
+            ; "method", `String n.method_
             ; "url", `String n.url
             ; "status", `Int n.status
             ; "error", `String n.error_text
@@ -792,10 +920,12 @@ module Events = struct
     ( total
     , List.map kept ~f:(fun n ->
         `Assoc
-          [ "seq", `Int n.seq
+          [ "id", `String n.id
+          ; "seq", `Int n.seq
           ; "method", `String n.method_
           ; "url", `String n.url
           ; "status", `Int n.status
+          ; "mime_type", `String n.mime_type
           ; "failed", `Bool n.failed
           ; "error", `String n.error_text
           ]) )
@@ -851,7 +981,8 @@ module Events = struct
       |> List.filter ~f:(fun n -> n.failed)
       |> List.map ~f:(fun n ->
         `Assoc
-          [ "method", `String n.method_
+          [ "id", `String n.id
+          ; "method", `String n.method_
           ; "url", `String n.url
           ; "status", `Int n.status
           ; "error", `String n.error_text

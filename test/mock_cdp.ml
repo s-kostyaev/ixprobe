@@ -237,12 +237,18 @@ let run ~port_file =
                       (`Assoc [ "frame", `Assoc [ "url", `String u ] ]);
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [ "frameId", `String "f1" ])
                   | "Network.getResponseBody" ->
+                    let req_id = string_field params "requestId" in
+                    let body =
+                      if String.equal req_id "req-1"
+                      then {|{"error":"validation_failed","fields":["email","name"],"count":2}|}
+                      else "<html><body><main><h1>Raw Mock</h1></main></body></html>"
+                    in
                     send_cdp_result
                       writer
                       ~id
                       ?session_id:sid
                       (`Assoc
-                        [ "body", `String "<html><body><main><h1>Raw Mock</h1></main></body></html>"
+                        [ "body", `String body
                         ; "base64Encoded", `Bool false
                         ])
                   | "Accessibility.getFullAXTree" ->
@@ -309,6 +315,8 @@ let run ~port_file =
                         if String.equal obj_id "obj-file"
                         then `Assoc [ "is_file", `Bool true; "multiple", `Bool false ]
                         else `Assoc [ "is_file", `Bool false; "multiple", `Bool false ]
+                      else if String.is_substring decl ~substring:"function(body, requestBody, status, mimeType)"
+                      then `List [ `String "email"; `String "name" ]
                       else if String.is_substring decl ~substring:"getBoundingClientRect" && String.is_substring decl ~substring:"computed"
                       then
                         `Assoc
@@ -446,7 +454,17 @@ let run ~port_file =
                           ~method_:"Network.requestWillBeSent"
                           (`Assoc
                             [ "requestId", `String "req-1"
-                            ; "request", `Assoc [ "url", `String "http://localhost:5173/api/save"; "method", `String "POST" ]
+                            ; ( "request"
+                              , `Assoc
+                                  [ "url", `String "http://localhost:5173/api/save"
+                                  ; "method", `String "POST"
+                                  ; "postData", `String {|{"email":"bad"}|}
+                                  ; ( "headers"
+                                    , `Assoc
+                                        [ "Content-Type", `String "application/json"
+                                        ; "Authorization", `String "Bearer secret-token"
+                                        ] )
+                                  ] )
                             ]);
                         send_cdp_event
                           writer
@@ -454,7 +472,14 @@ let run ~port_file =
                           ~method_:"Network.responseReceived"
                           (`Assoc
                             [ "requestId", `String "req-1"
-                            ; "response", `Assoc [ "url", `String "http://localhost:5173/api/save"; "status", `Int 500; "statusText", `String "Internal Server Error" ]
+                            ; ( "response"
+                              , `Assoc
+                                  [ "url", `String "http://localhost:5173/api/save"
+                                  ; "status", `Int 500
+                                  ; "statusText", `String "Internal Server Error"
+                                  ; "mimeType", `String "application/json"
+                                  ; "headers", `Assoc [ "content-type", `String "application/json" ]
+                                  ] )
                             ]);
                         send_cdp_event
                           writer
@@ -465,7 +490,14 @@ let run ~port_file =
                     then send_cdp_result writer ~id ?session_id:sid (`Assoc [])
                   | "Runtime.evaluate" ->
                     let expr = string_field params "expression" in
-                    if String.is_prefix expr ~prefix:"document.querySelector("
+                    if String.equal expr "globalThis"
+                    then
+                      send_cdp_result
+                        writer
+                        ~id
+                        ?session_id:sid
+                        (`Assoc [ "result", `Assoc [ "type", `String "object"; "objectId", `String "obj-global" ] ])
+                    else if String.is_prefix expr ~prefix:"document.querySelector("
                     then (
                       let oid =
                         if String.is_substring expr ~substring:"#file-input"

@@ -755,8 +755,13 @@ let console_command =
 
 let network_command =
   Command.async
-    ~summary:"List captured network requests and failures."
+    ~summary:"List captured network requests or inspect a specific request/response body by ID."
     (let%map_open.Command session = session_flag
+     and id =
+       flag
+         "--id"
+         (optional string)
+         ~doc:"ID Inspect full headers, request payload, and response body for request ID (e.g. n3)"
      and failed_only =
        flag "--failed" no_arg ~doc:"Show only failed (>=400 or transport error) requests"
      and since_last =
@@ -766,12 +771,32 @@ let network_command =
          ~doc:"Show only requests since the previous network query"
      and limit =
        flag "--limit" (optional_with_default 50 int) ~doc:"INT Max entries (1-200)"
+     and out_path =
+       flag
+         "--out"
+         (optional string)
+         ~doc:"PATH Write the full raw response body of --id to PATH"
+     and js =
+       flag
+         "--js"
+         (optional string)
+         ~doc:"EXPR Evaluate JS over the full response body of --id (variables: body, json, requestBody, status, mimeType)"
      in
      fun () ->
        with_slug session (fun slug ->
-         send_or_fail
-           ~slug
-           (Ixprobe_protocol.Request.Network { failed_only; since_last; limit })))
+         if Option.is_none id && (Option.is_some out_path || Option.is_some js)
+         then
+           fail
+             ~domain:Ixprobe_core.Error_domain.Contract
+             ~code:"MISSING_NETWORK_ID"
+             ~message:"--out and --js require --id <nN>."
+             ()
+         else (
+           let out_path = Option.map out_path ~f:resolve_absolute_path in
+           send_or_fail
+             ~slug
+             (Ixprobe_protocol.Request.Network
+                { id; failed_only; since_last; limit; out_path; js }))))
 ;;
 
 let downloads_command =

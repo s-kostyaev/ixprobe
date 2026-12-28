@@ -52,10 +52,17 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
    ```console
    ixprobe console --level error --since-last [--session <name>]
    ixprobe network --failed --since-last [--session <name>]
+   ixprobe network --id n3 [--js 'json.errors'] [--out ./resp.json] [--session <name>]
    ixprobe downloads [--id d1] [--wait] [--count N] [--since-last] [--out ./file.csv] [--session <name>]
    ixprobe downloads --cancel d2 [--session <name>]
    ixprobe dialog <accept|dismiss> [--prompt-text "text"] [--session <name>]
    ```
+   Failed network previews include short IDs (`n1`, `n2`, …). Use
+   `ixprobe network --id n3` to inspect headers (auth/cookie headers redacted),
+   request payload, and an 8 KiB response preview; responses larger than 8 KiB
+   are automatically written in full to `response.body_path` (or `--out`), and
+   `--js <expr>` runs JS over the **full** body (`body`, `json`, `requestBody`,
+   `status`, `mimeType`) without bloating context.
    If an action opens a JavaScript `alert`/`confirm`/`prompt`/`beforeunload`
    dialog, `ixprobe` returns immediately with `dialog_open` (never deadlocking);
    handle it with `ixprobe dialog accept|dismiss` before running further page
