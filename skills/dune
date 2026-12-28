@@ -1,4 +1,5 @@
 (install
  (section share)
  (files
-  (ixprobe/SKILL.md as skills/ixprobe/SKILL.md)))
+  (ixprobe/SKILL.md as skills/ixprobe/SKILL.md)
+  (ixprobe/references/frontend-debugging.md as skills/ixprobe/references/frontend-debugging.md)))
