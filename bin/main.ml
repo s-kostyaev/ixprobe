@@ -610,6 +610,16 @@ let click_command =
          send_or_fail ~slug (Ixprobe_protocol.Request.Click { target })))
 ;;
 
+let hover_command =
+  Command.async
+    ~summary:"Hover over an element by snapshot ref (eN) or CSS selector (triggers :hover/tooltips)."
+    (let%map_open.Command target = anon ("TARGET" %: string)
+     and session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         send_or_fail ~slug (Ixprobe_protocol.Request.Hover { target })))
+;;
+
 let fill_command =
   Command.async
     ~summary:"Fill a form control by snapshot ref (eN) or CSS selector."
@@ -736,6 +746,123 @@ let tab_command =
            send_or_fail
              ~slug
              (Ixprobe_protocol.Request.Tab_switch { target = String.strip action_or_id })))
+;;
+
+let wait_command =
+  Command.async
+    ~summary:"Wait until DOM selector, text, disappearance, or URL conditions are satisfied."
+    (let%map_open.Command selector =
+       flag "--selector" (optional string) ~doc:"CSS Wait until CSS selector matches an element"
+     and text =
+       flag "--text" (optional string) ~doc:"TEXT Wait until visible page text includes TEXT"
+     and gone =
+       flag "--gone" (optional string) ~doc:"CSS Wait until CSS selector is removed or hidden"
+     and url_contains =
+       flag "--url-contains" (optional string) ~doc:"SUBSTR Wait until location.href includes SUBSTR"
+     and timeout_ms =
+       flag
+         "--timeout-ms"
+         (optional_with_default 15000 int)
+         ~doc:"MS Maximum wait time in milliseconds (default 15000)"
+     and session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         if Option.is_none selector
+            && Option.is_none text
+            && Option.is_none gone
+            && Option.is_none url_contains
+         then
+           fail
+             ~domain:Ixprobe_core.Error_domain.Contract
+             ~code:"MISSING_WAIT_CONDITION"
+             ~message:"Specify at least one of --selector, --text, --gone, or --url-contains."
+             ()
+         else (
+           let sock_timeout =
+             Time_float.Span.of_ms (Float.of_int (Int.max 60000 (timeout_ms + 15000)))
+           in
+           send_or_fail
+             ~timeout:sock_timeout
+             ~slug
+             (Ixprobe_protocol.Request.Wait
+                { selector; text; gone; url_contains; timeout_ms }))))
+;;
+
+let frames_command =
+  Command.async
+    ~summary:"List frames (main + iframes) in the active tab with short IDs (main, f1, f2, ...)."
+    (let%map_open.Command session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         send_or_fail ~slug Ixprobe_protocol.Request.Frames))
+;;
+
+let frame_command =
+  Command.async
+    ~summary:"Switch command context to a frame (`main` or `f1`, `f2`, ...)."
+    (let%map_open.Command target = anon ("FRAME" %: string)
+     and session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         send_or_fail ~slug (Ixprobe_protocol.Request.Frame_switch { target })))
+;;
+
+let emulate_command =
+  Command.async
+    ~summary:"Emulate CSS media features (prefers-color-scheme, prefers-reduced-motion)."
+    (let%map_open.Command color_scheme =
+       flag
+         "--color-scheme"
+         (optional string)
+         ~doc:"MODE Color scheme: dark | light | auto"
+     and reduced_motion =
+       flag
+         "--reduced-motion"
+         (optional string)
+         ~doc:"MODE Reduced motion: reduce | no-preference | auto"
+     and session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         let validate ~allowed ~code ~label = function
+           | None -> Ok None
+           | Some raw ->
+             let v = String.lowercase (String.strip raw) in
+             if List.mem allowed v ~equal:String.equal
+             then Ok (Some v)
+             else
+               Error
+                 ( code
+                 , sprintf
+                     "Invalid %s %S (expected one of: %s)."
+                     label
+                     raw
+                     (String.concat ~sep:", " allowed) )
+         in
+         match
+           ( validate
+               ~allowed:[ "dark"; "light"; "auto" ]
+               ~code:"INVALID_COLOR_SCHEME"
+               ~label:"--color-scheme"
+               color_scheme
+           , validate
+               ~allowed:[ "reduce"; "no-preference"; "auto" ]
+               ~code:"INVALID_REDUCED_MOTION"
+               ~label:"--reduced-motion"
+               reduced_motion )
+         with
+         | Error (code, message), _ | _, Error (code, message) ->
+           fail ~domain:Ixprobe_core.Error_domain.Contract ~code ~message ()
+         | Ok None, Ok None ->
+           fail
+             ~domain:Ixprobe_core.Error_domain.Contract
+             ~code:"MISSING_EMULATE_FLAG"
+             ~message:"Specify at least one of --color-scheme or --reduced-motion."
+             ()
+         | Ok cs, Ok rm ->
+           send_or_fail
+             ~slug
+             (Ixprobe_protocol.Request.Emulate
+                { color_scheme = cs; reduced_motion = rm })))
 ;;
 
 let eval_command =
@@ -1346,13 +1473,18 @@ let command =
     ; "snapshot", snapshot_command
     ; "inspect", inspect_command
     ; "click", click_command
+    ; "hover", hover_command
     ; "fill", fill_command
     ; "upload", upload_command
     ; "press", press_command
     ; "scroll", scroll_command
+    ; "wait", wait_command
     ; "dialog", dialog_command
     ; "tabs", tabs_command
     ; "tab", tab_command
+    ; "frames", frames_command
+    ; "frame", frame_command
+    ; "emulate", emulate_command
     ; "eval", eval_command
     ; "check", check_command
     ; "console", console_command

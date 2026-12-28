@@ -16,6 +16,7 @@ cleanup() {
   "$BIN" close --session live-auth >/dev/null 2>&1 || true
   "$BIN" close --session live-ephem >/dev/null 2>&1 || true
   "$BIN" close --session live-files >/dev/null 2>&1 || true
+  "$BIN" close --session live-ax >/dev/null 2>&1 || true
   "$BIN" serve --stop >/dev/null 2>&1 || true
   [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null || true
   rm -rf "$TMP"
@@ -180,6 +181,63 @@ class H(http.server.BaseHTTPRequestHandler):
                     time.sleep(0.2)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+        elif self.path == "/ax":
+            b = b"""<!doctype html>
+<html>
+<head><title>AX Fixture</title></head>
+<body style="margin: 20px;">
+  <button id="hover-btn">Hover Me</button>
+  <div id="hover-state">IDLE</div>
+  <select id="country">
+    <option value="DE">Germany</option>
+    <option value="US">United States</option>
+  </select>
+  <input id="agree" type="checkbox" />
+  <button id="start-async">Start Async</button>
+  <div id="spinner">Loading...</div>
+  <div id="toast-host"></div>
+  <div style="margin-top: 40px;">
+    <iframe id="child-frame" name="demo-frame" src="/frame" width="320" height="120" style="border: 4px solid #333;"></iframe>
+  </div>
+  <script>
+    document.getElementById("hover-btn").addEventListener("mouseenter", () => {
+      document.getElementById("hover-state").textContent = "HOVERED";
+    });
+    document.getElementById("start-async").addEventListener("click", () => {
+      setTimeout(() => {
+        document.getElementById("spinner").style.display = "none";
+        const t = document.createElement("div");
+        t.id = "ready-toast";
+        t.textContent = "ASYNC_READY";
+        document.getElementById("toast-host").appendChild(t);
+      }, 250);
+    });
+  </script>
+</body>
+</html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        elif self.path == "/frame":
+            b = b"""<!doctype html>
+<html>
+<body style="margin: 10px;">
+  <button id="frame-btn">Click Inside Frame</button>
+  <div id="frame-out">WAITING</div>
+  <script>
+    document.getElementById("frame-btn").addEventListener("click", () => {
+      document.getElementById("frame-out").textContent = "FRAME_CLICKED";
+    });
+  </script>
+</body>
+</html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
         elif self.path == "/api/fail":
             b = b'{"error":"invalid_input","fields":["email","password"],"pad":"' + (b'x' * 9000) + b'"}'
             self.send_response(422)
@@ -387,5 +445,34 @@ new_tab_id=$(printf '%s\n' "$tab_click" | jq -r '.result.delta.tab_previews[-1].
 "$BIN" serve --status | jq -e '.ok == true and .result.host == true' >/dev/null
 "$BIN" serve --stop >/dev/null
 echo "   upload, download, and rapid serve --stop && serve restart all passed!"
+
+echo "8. Verify hover, smart fill (<select> label & checkbox), wait, iframe switching/clicking, and media emulation..."
+"$BIN" open "$BASE/ax" --session live-ax >/dev/null
+"$BIN" hover "#hover-btn" --session live-ax | jq -e '.ok == true and .result.action == "hover"' >/dev/null
+h_state=$("$BIN" eval 'document.getElementById("hover-state").textContent' --session live-ax | jq -r '.result.value')
+[ "$h_state" = "HOVERED" ] || { echo "Expected HOVERED, got $h_state" >&2; exit 1; }
+
+"$BIN" fill "#country" "United States" --session live-ax | jq -e '.ok == true' >/dev/null
+sel_val=$("$BIN" eval 'document.getElementById("country").value' --session live-ax | jq -r '.result.value')
+[ "$sel_val" = "US" ] || { echo "Expected US, got $sel_val" >&2; exit 1; }
+
+"$BIN" fill "#agree" "true" --session live-ax | jq -e '.ok == true' >/dev/null
+cb_val=$("$BIN" eval 'document.getElementById("agree").checked' --session live-ax | jq -r '.result.value')
+[ "$cb_val" = "true" ] || { echo "Expected checkbox true, got $cb_val" >&2; exit 1; }
+
+"$BIN" click "#start-async" --session live-ax >/dev/null
+"$BIN" wait --selector "#ready-toast" --text "ASYNC_READY" --gone "#spinner" --timeout-ms 5000 --session live-ax | jq -e '.ok == true and .result.matched == true' >/dev/null
+
+"$BIN" frames --session live-ax | jq -e '.ok == true and .result.count == 2 and .result.frames[1].id == "f1"' >/dev/null
+"$BIN" frame f1 --session live-ax | jq -e '.ok == true and .result.active_frame == "f1"' >/dev/null
+"$BIN" click "#frame-btn" --session live-ax | jq -e '.ok == true' >/dev/null
+fr_out=$("$BIN" eval 'document.getElementById("frame-out").textContent' --session live-ax | jq -r '.result.value')
+[ "$fr_out" = "FRAME_CLICKED" ] || { echo "Expected FRAME_CLICKED, got $fr_out" >&2; exit 1; }
+"$BIN" frame main --session live-ax | jq -e '.ok == true and .result.active_frame == "main"' >/dev/null
+
+"$BIN" emulate --color-scheme dark --reduced-motion reduce --session live-ax | jq -e '.ok == true and .result.color_scheme == "dark" and .result.reduced_motion == "reduce"' >/dev/null
+em_ok=$("$BIN" eval 'window.matchMedia("(prefers-color-scheme: dark)").matches && window.matchMedia("(prefers-reduced-motion: reduce)").matches' --session live-ax | jq -r '.result.value')
+[ "$em_ok" = "true" ] || { echo "Expected dark + reduced-motion matchMedia true, got $em_ok" >&2; exit 1; }
+echo "   hover, smart fill, wait, iframe click, and dark/reduced-motion emulation all passed!"
 
 echo "ALL LIVE CHROME SMOKE TESTS PASSED!"

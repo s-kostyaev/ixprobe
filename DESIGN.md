@@ -172,12 +172,16 @@ Commands:
 - `ixprobe snapshot [--session S] [--interactive-only] [--max-nodes N] [--out PATH]`
 - `ixprobe inspect <ref|css> [--session S]`
 - `ixprobe click <ref|css> [--session S]`
-- `ixprobe fill <ref|css> <value> [--session S]`
+- `ixprobe hover <ref|css> [--session S]` — moves the pointer to the element's center (triggering `:hover` styles and tooltips) and returns the standard compound action delta.
+- `ixprobe fill <ref|css> <value> [--session S]` — sets input/textarea values, matches `<select>` by option `value` or visible label, and toggles checkbox/radio controls (`true`/`false`), firing `input` and `change`.
 - `ixprobe upload <ref|css> <file>... [--session S]` — attaches one or more local files to an `<input type="file">` via CDP `DOM.setFileInputFiles` (validating file existence and `multiple` support) and returns the standard compound action delta.
 - `ixprobe press <key> [--target <ref|css>] [--session S]`
-- `ixprobe scroll [--x N] [--y N] [--target <ref|css>] [--session S]`
+- `ixprobe scroll [--x N] [--y N] [--target <ref|css>] [--session S]` — scrolls the window or target container, settles network activity, and returns post-settle `position` including `scroll_height`, `scroll_height_before`, `grew`, `at_top`, and `at_bottom`.
+- `ixprobe wait [--selector CSS] [--text STR] [--gone CSS] [--url-contains STR] [--timeout-ms MS] [--session S]` — polls without spending agent turns until all specified DOM/URL conditions hold or fails with `WAIT_TIMEOUT`.
 - `ixprobe dialog <accept|dismiss> [--prompt-text TEXT] [--session S]` — handles an open JavaScript `alert`/`confirm`/`prompt`/`beforeunload` dialog via CDP `Page.handleJavaScriptDialog`. Triggering actions race against `Page.javascriptDialogOpening` so dialogs never deadlock the CLI, and subsequent page commands fail fast with `DIALOG_OPEN`.
 - `ixprobe tabs [--session S]` / `ixprobe tab <tN | new [URL] | close [tN]> [--session S]` — discovers, lists, switches, opens, and closes browser tabs using short session IDs (`t1`, `t2`, …). When an action opens a popup or `target="_blank"` tab, `delta.new_tabs` / `delta.tab_previews` report it immediately.
+- `ixprobe frames [--session S]` / `ixprobe frame <fN | main> [--session S]` — lists frames (`main`, `f1`, `f2`, …) and scopes `snapshot`, `eval`, `wait`, `click`, `hover`, `fill`, and `inspect` to an `iframe` (automatically offsetting click/hover viewport coordinates via `DOM.getFrameOwner`).
+- `ixprobe emulate [--color-scheme dark|light|auto] [--reduced-motion reduce|no-preference|auto] [--session S]` — emulates CSS media features via `Emulation.setEmulatedMedia`.
 - `ixprobe eval <js> [--session S]`
 - `ixprobe check [--session S]`
 - `ixprobe console [--session S] [--level error|warn|all] [--since-last] [--limit N]`

@@ -62,6 +62,34 @@ and network error deltas:
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click e2 --session demo | jq -c '{ok, action: .result.action, target: .result.target, errs: .result.delta.new_console_errors, failed_reqs: .result.delta.new_failed_requests}'
   {"ok":true,"action":"click","target":"e2","errs":1,"failed_reqs":1}
 
+Hover, wait, frames/frame, and emulate work cleanly:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe hover e2 --session demo | jq -c '{ok, action: .result.action, target: .result.target}'
+  {"ok":true,"action":"hover","target":"e2"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe wait --selector ".toast" --text "Saved" --session demo | jq -c '{ok, action: .result.action, matched: .result.matched}'
+  {"ok":true,"action":"wait","matched":true}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe wait --session demo | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"MISSING_WAIT_CONDITION"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe frames --session demo | jq -c '{ok, count: .result.count, active: .result.active_frame, ids: [.result.frames[].id]}'
+  {"ok":true,"count":2,"active":"main","ids":["main","f1"]}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe frame f1 --session demo | jq -c '{ok, active: .result.active_frame, name: .result.name}'
+  {"ok":true,"active":"f1","name":"storybook-preview"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe frame main --session demo | jq -c '{ok, active: .result.active_frame, is_main: .result.is_main}'
+  {"ok":true,"active":"main","is_main":true}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe emulate --color-scheme dark --reduced-motion reduce --session demo | jq -c '{ok, cs: .result.color_scheme, rm: .result.reduced_motion}'
+  {"ok":true,"cs":"dark","rm":"reduce"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe emulate --color-scheme neon --session demo | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"INVALID_COLOR_SCHEME"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe snapshot --session demo >/dev/null
+
 Scroll reports post-settle scroll position, growth, and boundary flags:
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe scroll --y 600 --session demo | jq -c '{ok, action: .result.action, y: .result.position.y, sh: .result.position.scroll_height, before: .result.position.scroll_height_before, grew: .result.position.grew, at_top: .result.position.at_top, at_bottom: .result.position.at_bottom}'

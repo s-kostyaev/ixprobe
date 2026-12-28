@@ -203,6 +203,48 @@ let run ~port_file =
                     send_cdp_result writer ~id (`Assoc [])
                   | "DOM.setFileInputFiles" ->
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [])
+                  | "Page.getFrameTree" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      ?session_id:sid
+                      (`Assoc
+                        [ ( "frameTree"
+                          , `Assoc
+                              [ ( "frame"
+                                , `Assoc
+                                    [ "id", `String "frame-main"
+                                    ; "name", `String ""
+                                    ; "url", `String !current_url
+                                    ] )
+                              ; ( "childFrames"
+                                , `List
+                                    [ `Assoc
+                                        [ ( "frame"
+                                          , `Assoc
+                                              [ "id", `String "frame-child-1"
+                                              ; "name", `String "storybook-preview"
+                                              ; "url", `String "http://localhost:5173/iframe.html"
+                                              ] )
+                                        ; "childFrames", `List []
+                                        ]
+                                    ] )
+                              ] )
+                        ])
+                  | "Page.createIsolatedWorld" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      ?session_id:sid
+                      (`Assoc [ "executionContextId", `Int 42 ])
+                  | "DOM.getFrameOwner" ->
+                    send_cdp_result
+                      writer
+                      ~id
+                      ?session_id:sid
+                      (`Assoc [ "backendNodeId", `Int 303 ])
+                  | "Emulation.setEmulatedMedia" ->
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [])
                   | "Page.handleJavaScriptDialog" ->
                     let accept =
                       match assoc_find params "accept" with
@@ -597,6 +639,8 @@ let run ~port_file =
                           ; "at_left", `Bool true
                           ; "at_right", `Bool true
                           ]
+                      else if String.is_substring expr ~substring:"const sel =" && String.is_substring expr ~substring:"const gone ="
+                      then `Bool true
                       else if String.is_substring expr ~substring:"outerHTML"
                       then
                         `String

@@ -124,6 +124,20 @@ let%expect_test "Protocol request JSON roundtrip" =
     ; Tab_switch { target = "t2" }
     ; Tab_new { url = Some "https://example.com" }
     ; Tab_close { target = Some "t2" }
+    ; Hover { target = "e2" }
+    ; Wait
+        { selector = Some ".toast"
+        ; text = Some "Saved"
+        ; gone = Some ".spinner"
+        ; url_contains = Some "/app"
+        ; timeout_ms = 5000
+        }
+    ; Frames
+    ; Frame_switch { target = "f1" }
+    ; Emulate
+        { color_scheme = Some "dark"
+        ; reduced_motion = Some "reduce"
+        }
     ; Network
         { id = Some "n3"
         ; failed_only = false
@@ -171,6 +185,11 @@ let%expect_test "Protocol request JSON roundtrip" =
     | Ok _ -> print_endline "bad-session"
     | Error e -> printf "err: %s\n" e);
   [%expect {|
+    ok
+    ok
+    ok
+    ok
+    ok
     ok
     ok
     ok
