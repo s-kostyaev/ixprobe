@@ -67,8 +67,11 @@ module Request = struct
         ; limit : int
         }
     | Downloads of
-        { since_last : bool
+        { id : string option
+        ; cancel : string option
+        ; since_last : bool
         ; wait : bool
+        ; count : int
         ; timeout_ms : int
         ; limit : int
         ; out_path : string option
@@ -171,11 +174,14 @@ module Request = struct
           ; "since_last", `Bool since_last
           ; "limit", `Int limit
           ] )
-      | Downloads { since_last; wait; timeout_ms; limit; out_path } ->
+      | Downloads { id; cancel; since_last; wait; count; timeout_ms; limit; out_path } ->
         ( "downloads"
         , List.filter_opt
-            [ Some ("since_last", `Bool since_last)
+            [ opt_string "id" id
+            ; opt_string "cancel" cancel
+            ; Some ("since_last", `Bool since_last)
             ; Some ("wait", `Bool wait)
+            ; Some ("count", `Int count)
             ; Some ("timeout_ms", `Int timeout_ms)
             ; Some ("limit", `Int limit)
             ; opt_string "out_path" out_path
@@ -399,12 +405,15 @@ module Request = struct
          let%bind limit = int_field ~default:50 fields "limit" in
          Ok (Network { failed_only; since_last; limit })
        | "downloads" ->
+         let%bind id = opt_string_field fields "id" in
+         let%bind cancel = opt_string_field fields "cancel" in
          let%bind since_last = bool_field ~default:false fields "since_last" in
          let%bind wait = bool_field ~default:false fields "wait" in
+         let%bind count = int_field ~default:1 fields "count" in
          let%bind timeout_ms = int_field ~default:15000 fields "timeout_ms" in
          let%bind limit = int_field ~default:50 fields "limit" in
          let%bind out_path = opt_string_field fields "out_path" in
-         Ok (Downloads { since_last; wait; timeout_ms; limit; out_path })
+         Ok (Downloads { id; cancel; since_last; wait; count; timeout_ms; limit; out_path })
        | "screenshot" ->
          let%bind out_path = opt_string_field fields "out_path" in
          let%bind full_page = bool_field ~default:false fields "full_page" in

@@ -180,7 +180,8 @@ module Events = struct
     }
 
   type download_entry =
-    { seq : int
+    { id : string
+    ; seq : int
     ; mutable updated_seq : int
     ; guid : string
     ; url : string
@@ -193,9 +194,11 @@ module Events = struct
 
   type t =
     { mutable next_seq : int
+    ; mutable next_download_id : int
     ; console : console_entry Queue.t
     ; network : network_entry Queue.t
     ; downloads : download_entry Queue.t
+    ; downloads_by_id : (string, download_entry) Hashtbl.t
     ; downloads_by_guid : (string, download_entry) Hashtbl.t
     ; inflight : (string, string * string * int * string) Hashtbl.t
     ; mutable current_url : string
@@ -210,9 +213,11 @@ module Events = struct
 
   let create () =
     { next_seq = 0
+    ; next_download_id = 0
     ; console = Queue.create ()
     ; network = Queue.create ()
     ; downloads = Queue.create ()
+    ; downloads_by_id = String.Table.create ()
     ; downloads_by_guid = String.Table.create ()
     ; inflight = String.Table.create ()
     ; current_url = "about:blank"
@@ -229,6 +234,17 @@ module Events = struct
     while Queue.length q > max_entries do
       ignore (Queue.dequeue q)
     done
+  ;;
+
+  let alloc_download_id t =
+    t.next_download_id <- t.next_download_id + 1;
+    sprintf "d%d" t.next_download_id
+  ;;
+
+  let find_download t id_or_guid =
+    match Hashtbl.find t.downloads_by_id id_or_guid with
+    | Some _ as hit -> hit
+    | None -> Hashtbl.find t.downloads_by_guid id_or_guid
   ;;
 
   let notify_download_waiters t =
@@ -253,8 +269,8 @@ module Events = struct
     Queue.count t.downloads ~f:(fun d -> String.equal d.state "inProgress")
   ;;
 
-  let has_downloads_since t ~min_seq =
-    Queue.exists t.downloads ~f:(fun d -> d.updated_seq > min_seq)
+  let downloads_count_since t ~min_seq =
+    Queue.count t.downloads ~f:(fun d -> d.updated_seq > min_seq)
   ;;
 
   let next_seq t =
@@ -499,22 +515,31 @@ module Events = struct
              | "" -> guid
              | name -> name
            in
-           let seq = next_seq t in
-           let entry =
-             { seq
-             ; updated_seq = seq
-             ; guid
-             ; url
-             ; suggested_filename
-             ; state = "inProgress"
-             ; total_bytes = 0
-             ; received_bytes = 0
-             ; path = None
-             }
-           in
-           push_bounded t.downloads entry;
-           Hashtbl.set t.downloads_by_guid ~key:guid ~data:entry;
-           notify_download_waiters t)
+           match Hashtbl.find t.downloads_by_guid guid with
+           | Some _ ->
+             (* Chrome emits both Page.downloadWillBegin and Browser.downloadWillBegin
+                for the same guid; deduplicate so only one entry is tracked. *)
+             ()
+           | None ->
+             let seq = next_seq t in
+             let id = alloc_download_id t in
+             let entry =
+               { id
+               ; seq
+               ; updated_seq = seq
+               ; guid
+               ; url
+               ; suggested_filename
+               ; state = "inProgress"
+               ; total_bytes = 0
+               ; received_bytes = 0
+               ; path = None
+               }
+             in
+             push_bounded t.downloads entry;
+             Hashtbl.set t.downloads_by_id ~key:id ~data:entry;
+             Hashtbl.set t.downloads_by_guid ~key:guid ~data:entry;
+             notify_download_waiters t)
        | "Browser.downloadProgress" | "Page.downloadProgress" ->
          let guid = string_field fields "guid" in
          if not (String.is_empty guid)
@@ -532,8 +557,10 @@ module Events = struct
              | Some e -> e
              | None ->
                let seq = next_seq t in
+               let id = alloc_download_id t in
                let e =
-                 { seq
+                 { id
+                 ; seq
                  ; updated_seq = seq
                  ; guid
                  ; url = ""
@@ -545,16 +572,26 @@ module Events = struct
                  }
                in
                push_bounded t.downloads e;
+               Hashtbl.set t.downloads_by_id ~key:id ~data:e;
                Hashtbl.set t.downloads_by_guid ~key:guid ~data:e;
                e
            in
+           let already_terminal =
+             String.equal entry.state "completed" || String.equal entry.state "canceled"
+           in
            entry.total_bytes <- Int.max entry.total_bytes total_bytes;
            entry.received_bytes <- Int.max entry.received_bytes received_bytes;
-           entry.state <- state;
-           entry.updated_seq <- next_seq t;
-           if String.equal state "completed"
-           then finalize_download_file t entry ~cdp_file_path;
-           notify_download_waiters t)
+           if not (already_terminal && String.equal state "inProgress")
+           then (
+             let changed =
+               (not (String.equal entry.state state))
+               || (not already_terminal)
+             in
+             entry.state <- state;
+             if changed then entry.updated_seq <- next_seq t;
+             if String.equal state "completed"
+             then finalize_download_file t entry ~cdp_file_path;
+             notify_download_waiters t))
        | "Page.frameNavigated" ->
          (match assoc_find fields "frame" with
           | Some (`Assoc ff) ->
@@ -603,7 +640,8 @@ module Events = struct
         new_dls :=
           `Assoc
             (List.filter_opt
-               [ Some ("guid", `String d.guid)
+               [ Some ("id", `String d.id)
+               ; Some ("guid", `String d.guid)
                ; Some ("filename", `String d.suggested_filename)
                ; Some ("state", `String d.state)
                ; Some ("bytes", `Int d.received_bytes)
@@ -684,7 +722,8 @@ module Events = struct
   let download_entry_to_yojson (d : download_entry) =
     `Assoc
       (List.filter_opt
-         [ Some ("seq", `Int d.seq)
+         [ Some ("id", `String d.id)
+         ; Some ("seq", `Int d.seq)
          ; Some ("guid", `String d.guid)
          ; Some ("url", `String d.url)
          ; Some ("filename", `String d.suggested_filename)
@@ -706,12 +745,11 @@ module Events = struct
     let kept =
       if total <= limit then items else List.drop items (total - limit)
     in
-    let latest_completed =
-      List.rev items
-      |> List.find ~f:(fun d ->
+    let completed =
+      List.filter kept ~f:(fun d ->
         String.equal d.state "completed" && Option.is_some d.path)
     in
-    total, List.map kept ~f:download_entry_to_yojson, latest_completed
+    total, List.map kept ~f:download_entry_to_yojson, completed
   ;;
 
   let all_errors t =

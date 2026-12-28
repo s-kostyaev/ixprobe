@@ -746,8 +746,19 @@ let network_command =
 
 let downloads_command =
   Command.async
-    ~summary:"List, wait for, or copy files downloaded during the session."
+    ~summary:"List, wait for, copy, or cancel files downloaded during the session."
     (let%map_open.Command session = session_flag
+     and id =
+       flag
+         "--id"
+         ~aliases:[ "--guid" ]
+         (optional string)
+         ~doc:"ID Inspect, wait for, or copy a specific download by short id (d1) or Chrome guid"
+     and cancel =
+       flag
+         "--cancel"
+         (optional string)
+         ~doc:"ID Cancel an in-progress download by short id (d1) or Chrome guid"
      and since_last =
        flag
          "--since-last"
@@ -758,6 +769,11 @@ let downloads_command =
          "--wait"
          no_arg
          ~doc:"Wait for active (or incoming) downloads to finish before returning"
+     and count =
+       flag
+         "--count"
+         (optional_with_default 1 int)
+         ~doc:"INT Minimum matching downloads when --wait is set without --id (default 1)"
      and timeout_ms =
        flag
          "--timeout-ms"
@@ -769,19 +785,28 @@ let downloads_command =
        flag
          "--out"
          (optional string)
-         ~doc:"PATH Copy the latest completed download to PATH (file or directory)"
+         ~doc:"PATH Copy target download (or all completed downloads when PATH is a directory)"
      in
      fun () ->
        with_slug session (fun slug ->
-         let out_path = Option.map out_path ~f:resolve_absolute_path in
-         let sock_timeout =
-           Time_float.Span.of_ms (Float.of_int (Int.max 60000 (timeout_ms + 15000)))
-         in
-         send_or_fail
-           ~timeout:sock_timeout
-           ~slug
-           (Ixprobe_protocol.Request.Downloads
-              { since_last; wait; timeout_ms; limit; out_path })))
+         if Option.is_some cancel
+            && (Option.is_some id || Option.is_some out_path || wait)
+         then
+           fail
+             ~domain:Ixprobe_core.Error_domain.Contract
+             ~code:"CONFLICTING_DOWNLOAD_FLAGS"
+             ~message:"--cancel cannot be combined with --id, --out, or --wait."
+             ()
+         else (
+           let out_path = Option.map out_path ~f:resolve_absolute_path in
+           let sock_timeout =
+             Time_float.Span.of_ms (Float.of_int (Int.max 60000 (timeout_ms + 15000)))
+           in
+           send_or_fail
+             ~timeout:sock_timeout
+             ~slug
+             (Ixprobe_protocol.Request.Downloads
+                { id; cancel; since_last; wait; count; timeout_ms; limit; out_path }))))
 ;;
 
 let screenshot_command =

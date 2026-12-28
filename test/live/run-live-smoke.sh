@@ -23,7 +23,7 @@ cleanup() {
 trap cleanup EXIT
 
 python3 - "$TMP/port" <<'PY' &
-import http.server, sys
+import http.server, sys, time
 
 PORT_FILE = sys.argv[1]
 
@@ -78,6 +78,7 @@ FILES_HTML = """<!doctype html>
   <input id="multi-file" type="file" multiple />
   <div id="upload-result">NONE</div>
   <a id="dl-link" href="/download/hello.txt" download="hello.txt">Download report</a>
+  <a id="slow-dl-link" href="/download/slow.bin" download="slow.bin">Download huge</a>
   <script>
     async function showFiles(input) {
       const parts = [];
@@ -126,6 +127,23 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             self.wfile.write(b)
+        elif self.path == "/download/slow.bin":
+            total = 20 * 1024 * 1024
+            chunk = b"x" * 16384
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="slow.bin"')
+            self.send_header("Content-Length", str(total))
+            self.end_headers()
+            sent = 0
+            try:
+                while sent < total:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    sent += len(chunk)
+                    time.sleep(0.2)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         else:
             self.send_response(404)
             self.end_headers()
@@ -233,16 +251,29 @@ up_multi_text=$("$BIN" eval 'document.getElementById("upload-result").textConten
 
 dl_click=$("$BIN" click "#dl-link" --session live-files)
 printf '%s\n' "$dl_click" | jq -e '.ok == true' >/dev/null
-dl_json=$("$BIN" downloads --session live-files --wait --out "$TMP/copied-hello.txt")
+dl_id=$(printf '%s\n' "$dl_click" | jq -r '.result.delta.download_previews[0].id // "d1"')
+dl_json=$("$BIN" downloads --session live-files --id "$dl_id" --wait --out "$TMP/copied-hello.txt")
 printf '%s\n' "$dl_json" | jq -e '
   .ok == true
-  and .result.returned >= 1
-  and .result.entries[-1].state == "completed"
-  and .result.entries[-1].filename == "hello.txt"
+  and .result.returned == 1
+  and .result.entries[0].id == "'"$dl_id"'"
+  and .result.entries[0].state == "completed"
+  and .result.entries[0].filename == "hello.txt"
   and (.result.saved_to | endswith("copied-hello.txt"))
 ' >/dev/null
 dl_body=$(cat "$TMP/copied-hello.txt")
 [ "$dl_body" = "ixprobe-downloaded-content" ] || { echo "Unexpected download body: $dl_body" >&2; exit 1; }
+
+slow_click=$("$BIN" click "#slow-dl-link" --session live-files)
+slow_id=$(printf '%s\n' "$slow_click" | jq -r '.result.delta.download_previews[-1].id')
+[ -n "$slow_id" ] && [ "$slow_id" != "null" ] || { echo "Expected slow download id in delta: $slow_click" >&2; exit 1; }
+cancel_json=$("$BIN" downloads --session live-files --cancel "$slow_id")
+printf '%s\n' "$cancel_json" | jq -e '
+  .ok == true
+  and .result.id == "'"$slow_id"'"
+  and .result.canceled == true
+  and .result.state == "canceled"
+' >/dev/null
 
 "$BIN" serve >/dev/null
 "$BIN" render "$BASE/files" --rendered-dom "$TMP/r.html" --metadata "$TMP/m.json" >/dev/null

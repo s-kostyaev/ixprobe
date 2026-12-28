@@ -449,21 +449,27 @@ let ensure_browser ?initial_url ?headed_override st =
 
 let settle_page ?(max_wait_ms = 4000) st =
   let%bind () = Clock.after (Time_float.Span.of_ms 150.) in
-  let deadline =
-    Time_float.add (Time_float.now ()) (Time_float.Span.of_ms (Float.of_int max_wait_ms))
+  let now0 = Time_float.now () in
+  let deadline = Time_float.add now0 (Time_float.Span.of_ms (Float.of_int max_wait_ms)) in
+  let dl_deadline =
+    Time_float.add now0 (Time_float.Span.of_ms (Float.of_int (Int.min max_wait_ms 1500)))
   in
   let rec loop quiet_ticks =
-    if Time_float.( >= ) (Time_float.now ()) deadline
+    let now = Time_float.now () in
+    if Time_float.( >= ) now deadline
     then return ()
     else (
       let inflight = Ixprobe_cdp.Events.inflight_count st.events in
-      let dl_in_progress = Ixprobe_cdp.Events.in_progress_downloads_count st.events in
+      let dl_in_progress =
+        Time_float.( < ) now dl_deadline
+        && Ixprobe_cdp.Events.in_progress_downloads_count st.events > 0
+      in
       let%bind ready =
         match%map eval_value ~await_promise:false st "document.readyState" with
         | Ok (`String "complete") -> true
         | _ -> false
       in
-      if inflight = 0 && dl_in_progress = 0 && ready
+      if inflight = 0 && (not dl_in_progress) && ready
       then
         if quiet_ticks >= 1
         then return ()
@@ -2235,52 +2241,35 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
              ; "entries", `List items
              ])
          ())
-  | Downloads { since_last; wait; timeout_ms; limit; out_path } ->
+  | Downloads { id; cancel; since_last; wait; count; timeout_ms; limit; out_path } ->
     let limit = Int.clamp_exn limit ~min:1 ~max:200 in
+    let count = Int.clamp_exn count ~min:1 ~max:200 in
     let timeout_ms = Int.clamp_exn timeout_ms ~min:100 ~max:120000 in
-    let%bind () =
-      if not wait
-      then return ()
-      else (
-        let min_seq =
-          if since_last then Ixprobe_cdp.Events.last_downloads_seq st.events else 0
-        in
-        let deadline =
-          Time_float.add
-            (Time_float.now ())
-            (Time_float.Span.of_ms (Float.of_int timeout_ms))
-        in
-        let rec wait_loop () =
-          let in_prog = Ixprobe_cdp.Events.in_progress_downloads_count st.events in
-          let has_any = Ixprobe_cdp.Events.has_downloads_since st.events ~min_seq in
-          if in_prog = 0 && has_any
-          then return ()
-          else (
-            let rem = Time_float.diff deadline (Time_float.now ()) in
-            if Time_float.Span.( <= ) rem Time_float.Span.zero
-            then return ()
-            else (
-              match%bind Ixprobe_cdp.Events.wait_download_change st.events ~timeout:rem with
-              | `Timeout -> return ()
-              | `Changed -> wait_loop ()))
-        in
-        wait_loop ())
-    in
-    let total, items, latest_completed =
-      Ixprobe_cdp.Events.downloads_list st.events ~since_last ~limit
+    let dl_dir =
+      Ixprobe_cdp.Events.downloads_dir st.events
+      |> Option.value ~default:(Paths.downloads_dir ~slug:st.config.slug)
     in
     let copy_file ~src ~dst =
       Or_error.try_with (fun () ->
-        let final_dst =
+        let is_dir_target =
+          String.is_suffix dst ~suffix:"/"
+          ||
           match
             try Some (Core_unix.stat dst) with
             | Core_unix.Unix_error (Core_unix.ENOENT, _, _) -> None
           with
-          | Some st_info when Poly.equal st_info.st_kind Core_unix.S_DIR ->
-            Filename.concat dst (Filename.basename src)
-          | _ -> dst
+          | Some st_info -> Poly.equal st_info.st_kind Core_unix.S_DIR
+          | None -> false
         in
-        Core_unix.mkdir_p ~perm:0o700 (Filename.dirname final_dst);
+        let final_dst =
+          if is_dir_target
+          then (
+            Core_unix.mkdir_p ~perm:0o700 dst;
+            Filename.concat dst (Filename.basename src))
+          else (
+            Core_unix.mkdir_p ~perm:0o700 (Filename.dirname dst);
+            dst)
+        in
         let buf = Bytes.create 65536 in
         In_channel.with_file ~binary:true src ~f:(fun ic ->
           Out_channel.with_file ~binary:true final_dst ~f:(fun oc ->
@@ -2294,55 +2283,306 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
             pump ()));
         final_dst)
     in
-    let dl_dir =
-      Ixprobe_cdp.Events.downloads_dir st.events
-      |> Option.value ~default:(Paths.downloads_dir ~slug:st.config.slug)
+    let is_dir_dest dest =
+      String.is_suffix dest ~suffix:"/"
+      ||
+      match
+        try Some (Core_unix.stat dest) with
+        | Core_unix.Unix_error (Core_unix.ENOENT, _, _) -> None
+      with
+      | Some st_info -> Poly.equal st_info.st_kind Core_unix.S_DIR
+      | None -> false
     in
-    (match out_path with
-     | None ->
-       Deferred.return
-         (Ixprobe_core.Envelope.success
-            ~result:
-              (`Assoc
-                [ "downloads_dir", `String dl_dir
-                ; "total", `Int total
-                ; "returned", `Int (List.length items)
-                ; "entries", `List items
-                ])
-            ())
-     | Some dest ->
-       (match latest_completed with
+    (match cancel with
+     | Some target_id ->
+       (match Ixprobe_cdp.Events.find_download st.events target_id with
         | None ->
           err
-            Ixprobe_core.Error_domain.Target
-            "NO_COMPLETED_DOWNLOAD"
-            "No completed download matched the query to save."
+            ~next:(sprintf "ixprobe downloads --session %s" slug_s)
+            Ixprobe_core.Error_domain.Contract
+            "UNKNOWN_DOWNLOAD_ID"
+            (sprintf "Unknown download id %S." target_id)
         | Some entry ->
-          (match entry.path with
+          if not (String.equal entry.state "inProgress")
+          then
+            Deferred.return
+              (Ixprobe_core.Envelope.success
+                 ~result:
+                   (`Assoc
+                     [ "id", `String entry.id
+                     ; "guid", `String entry.guid
+                     ; "state", `String entry.state
+                     ; "canceled", `Bool false
+                     ; "already_finished", `Bool true
+                     ; "entry", Ixprobe_cdp.Events.download_entry_to_yojson entry
+                     ])
+                 ())
+          else (
+            match st.cdp with
+            | None ->
+              err
+                Ixprobe_core.Error_domain.Environment
+                "BROWSER_NOT_CONNECTED"
+                "No active browser connection."
+            | Some cdp ->
+              (match%bind
+                 Ixprobe_cdp.Client.call
+                   cdp
+                   ~method_:"Browser.cancelDownload"
+                   ~params:(`Assoc [ "guid", `String entry.guid ])
+               with
+               | Error (`Timeout msg) -> err Ixprobe_core.Error_domain.Timeout "CDP_TIMEOUT" msg
+               | Error (`Protocol msg) ->
+                 err Ixprobe_core.Error_domain.Protocol "CDP_PROTOCOL_ERROR" msg
+               | Error (`Target msg) -> err Ixprobe_core.Error_domain.Target "CDP_ERROR" msg
+               | Ok _ ->
+                 let cancel_deadline =
+                   Time_float.add (Time_float.now ()) (Time_float.Span.of_ms 1500.)
+                 in
+                 let rec wait_cancel () =
+                   if not (String.equal entry.state "inProgress")
+                   then return ()
+                   else (
+                     let rem = Time_float.diff cancel_deadline (Time_float.now ()) in
+                     if Time_float.Span.( <= ) rem Time_float.Span.zero
+                     then return ()
+                     else (
+                       match%bind
+                         Ixprobe_cdp.Events.wait_download_change st.events ~timeout:rem
+                       with
+                       | `Timeout -> return ()
+                       | `Changed -> wait_cancel ()))
+                 in
+                 let%map () = wait_cancel () in
+                 Ixprobe_core.Envelope.success
+                   ~result:
+                     (`Assoc
+                       [ "id", `String entry.id
+                       ; "guid", `String entry.guid
+                       ; "state", `String entry.state
+                       ; "canceled", `Bool (String.equal entry.state "canceled")
+                       ; "already_finished", `Bool false
+                       ; "entry", Ixprobe_cdp.Events.download_entry_to_yojson entry
+                       ])
+                   ())))
+     | None ->
+       (match id with
+        | Some target_id ->
+          (match Ixprobe_cdp.Events.find_download st.events target_id with
            | None ->
              err
-               Ixprobe_core.Error_domain.Target
-               "DOWNLOAD_FILE_MISSING"
-               "Completed download has no local file path."
-           | Some src ->
-             (match copy_file ~src ~dst:dest with
-              | Error e ->
-                err
-                  Ixprobe_core.Error_domain.Environment
-                  "DOWNLOAD_COPY_FAILED"
-                  (sprintf "Failed to copy %s to %s: %s" src dest (Error.to_string_hum e))
-              | Ok saved_to ->
+               ~next:(sprintf "ixprobe downloads --session %s" slug_s)
+               Ixprobe_core.Error_domain.Contract
+               "UNKNOWN_DOWNLOAD_ID"
+               (sprintf "Unknown download id %S." target_id)
+           | Some entry ->
+             let%bind () =
+               if not wait
+               then return ()
+               else (
+                 let deadline =
+                   Time_float.add
+                     (Time_float.now ())
+                     (Time_float.Span.of_ms (Float.of_int timeout_ms))
+                 in
+                 let rec wait_one () =
+                   if not (String.equal entry.state "inProgress")
+                   then return ()
+                   else (
+                     let rem = Time_float.diff deadline (Time_float.now ()) in
+                     if Time_float.Span.( <= ) rem Time_float.Span.zero
+                     then return ()
+                     else (
+                       match%bind
+                         Ixprobe_cdp.Events.wait_download_change st.events ~timeout:rem
+                       with
+                       | `Timeout -> return ()
+                       | `Changed -> wait_one ()))
+                 in
+                 wait_one ())
+             in
+             let entry_json = Ixprobe_cdp.Events.download_entry_to_yojson entry in
+             (match out_path with
+              | None ->
                 Deferred.return
                   (Ixprobe_core.Envelope.success
                      ~result:
                        (`Assoc
                          [ "downloads_dir", `String dl_dir
-                         ; "saved_to", `String saved_to
-                         ; "total", `Int total
-                         ; "returned", `Int (List.length items)
-                         ; "entries", `List items
+                         ; "total", `Int 1
+                         ; "returned", `Int 1
+                         ; "entries", `List [ entry_json ]
                          ])
-                     ())))))
+                     ())
+              | Some dest ->
+                if String.equal entry.state "inProgress"
+                then
+                  err
+                    ~next:
+                      (sprintf
+                         "ixprobe downloads --id %s --wait --out %S --session %s"
+                         entry.id
+                         dest
+                         slug_s)
+                    Ixprobe_core.Error_domain.Target
+                    "DOWNLOAD_IN_PROGRESS"
+                    (sprintf "Download %s is still in progress." entry.id)
+                else if String.equal entry.state "canceled"
+                then
+                  err
+                    Ixprobe_core.Error_domain.Target
+                    "DOWNLOAD_CANCELED"
+                    (sprintf "Download %s was canceled." entry.id)
+                else (
+                  match entry.path with
+                  | None ->
+                    err
+                      Ixprobe_core.Error_domain.Target
+                      "DOWNLOAD_FILE_MISSING"
+                      (sprintf "Download %s has no local file path." entry.id)
+                  | Some src ->
+                    (match copy_file ~src ~dst:dest with
+                     | Error e ->
+                       err
+                         Ixprobe_core.Error_domain.Environment
+                         "DOWNLOAD_COPY_FAILED"
+                         (sprintf
+                            "Failed to copy %s to %s: %s"
+                            src
+                            dest
+                            (Error.to_string_hum e))
+                     | Ok saved_to ->
+                       Deferred.return
+                         (Ixprobe_core.Envelope.success
+                            ~result:
+                              (`Assoc
+                                [ "downloads_dir", `String dl_dir
+                                ; "saved_to", `String saved_to
+                                ; "saved_files", `List [ `String saved_to ]
+                                ; "total", `Int 1
+                                ; "returned", `Int 1
+                                ; "entries", `List [ entry_json ]
+                                ])
+                            ())))))
+        | None ->
+          let%bind () =
+            if not wait
+            then return ()
+            else (
+              let min_seq =
+                if since_last then Ixprobe_cdp.Events.last_downloads_seq st.events else 0
+              in
+              let deadline =
+                Time_float.add
+                  (Time_float.now ())
+                  (Time_float.Span.of_ms (Float.of_int timeout_ms))
+              in
+              let rec wait_loop () =
+                let in_prog = Ixprobe_cdp.Events.in_progress_downloads_count st.events in
+                let matched = Ixprobe_cdp.Events.downloads_count_since st.events ~min_seq in
+                if in_prog = 0 && matched >= count
+                then return ()
+                else (
+                  let rem = Time_float.diff deadline (Time_float.now ()) in
+                  if Time_float.Span.( <= ) rem Time_float.Span.zero
+                  then return ()
+                  else (
+                    match%bind
+                      Ixprobe_cdp.Events.wait_download_change st.events ~timeout:rem
+                    with
+                    | `Timeout -> return ()
+                    | `Changed -> wait_loop ()))
+              in
+              wait_loop ())
+          in
+          let total, items, completed_entries =
+            Ixprobe_cdp.Events.downloads_list st.events ~since_last ~limit
+          in
+          (match out_path with
+           | None ->
+             Deferred.return
+               (Ixprobe_core.Envelope.success
+                  ~result:
+                    (`Assoc
+                      [ "downloads_dir", `String dl_dir
+                      ; "total", `Int total
+                      ; "returned", `Int (List.length items)
+                      ; "entries", `List items
+                      ])
+                  ())
+           | Some dest ->
+             if List.is_empty completed_entries
+             then
+               err
+                 Ixprobe_core.Error_domain.Target
+                 "NO_COMPLETED_DOWNLOAD"
+                 "No completed download matched the query to save."
+             else if is_dir_dest dest
+             then (
+               let copied =
+                 List.fold_result completed_entries ~init:[] ~f:(fun acc entry ->
+                   match entry.path with
+                   | None -> Ok acc
+                   | Some src ->
+                     Result.map (copy_file ~src ~dst:dest) ~f:(fun saved -> saved :: acc))
+                 |> Result.map ~f:List.rev
+               in
+               match copied with
+               | Error e ->
+                 err
+                   Ixprobe_core.Error_domain.Environment
+                   "DOWNLOAD_COPY_FAILED"
+                   (sprintf "Failed to copy downloads to %s: %s" dest (Error.to_string_hum e))
+               | Ok saved_files ->
+                 let saved_to_field =
+                   match List.last saved_files with
+                   | Some last -> [ "saved_to", `String last ]
+                   | None -> []
+                 in
+                 Deferred.return
+                   (Ixprobe_core.Envelope.success
+                      ~result:
+                        (`Assoc
+                          ([ "downloads_dir", `String dl_dir
+                           ; "saved_files", `List (List.map saved_files ~f:(fun s -> `String s))
+                           ; "total", `Int total
+                           ; "returned", `Int (List.length items)
+                           ; "entries", `List items
+                           ]
+                           @ saved_to_field))
+                      ()))
+             else (
+               let entry = List.last_exn completed_entries in
+               match entry.path with
+               | None ->
+                 err
+                   Ixprobe_core.Error_domain.Target
+                   "DOWNLOAD_FILE_MISSING"
+                   "Completed download has no local file path."
+               | Some src ->
+                 (match copy_file ~src ~dst:dest with
+                  | Error e ->
+                    err
+                      Ixprobe_core.Error_domain.Environment
+                      "DOWNLOAD_COPY_FAILED"
+                      (sprintf
+                         "Failed to copy %s to %s: %s"
+                         src
+                         dest
+                         (Error.to_string_hum e))
+                  | Ok saved_to ->
+                    Deferred.return
+                      (Ixprobe_core.Envelope.success
+                         ~result:
+                           (`Assoc
+                             [ "downloads_dir", `String dl_dir
+                             ; "saved_to", `String saved_to
+                             ; "saved_files", `List [ `String saved_to ]
+                             ; "total", `Int total
+                             ; "returned", `Int (List.length items)
+                             ; "entries", `List items
+                             ])
+                         ()))))))
   | Screenshot { out_path; full_page; selector; annotate } ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m

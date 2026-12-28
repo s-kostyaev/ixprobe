@@ -52,11 +52,14 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
    ```console
    ixprobe console --level error --since-last [--session <name>]
    ixprobe network --failed --since-last [--session <name>]
-   ixprobe downloads --wait [--since-last] [--out ./file.csv] [--session <name>]
+   ixprobe downloads [--id d1] [--wait] [--count N] [--since-last] [--out ./file.csv] [--session <name>]
+   ixprobe downloads --cancel d2 [--session <name>]
    ```
-   Downloaded files are stored under `<state-dir>/sessions/<name>/downloads/`
-   with sanitized original filenames, so sandboxed agents can read them directly
-   or copy the latest completed file with `--out`.
+   Each download gets a short session ID (`d1`, `d2`, … alongside Chrome's `guid`)
+   and is saved under `<state-dir>/sessions/<name>/downloads/` with a sanitized
+   filename. Pass `--id d1` to inspect, wait for, or copy a specific download,
+   `--out ./dir/` (a directory) to copy all completed downloads from the query,
+   or `--cancel d2` to abort an in-progress download via CDP.
 
 5. **Inspect exact layout and CSS cascade when styling looks wrong**:
    ```console
