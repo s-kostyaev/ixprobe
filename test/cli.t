@@ -3,7 +3,7 @@ WebSocket client, accessibility refs, compound action deltas, CSS inspection,
 deterministic checks, annotated screenshots, and handoff/resume.
 
   $ ixprobe about
-  {"ok":true,"result":{"name":"ixprobe","version":"0.2.0"}}
+  {"ok":true,"result":{"name":"ixprobe","version":"0.3.0"}}
 
 Missing session returns a typed contract error with a next command:
 
