@@ -66,9 +66,12 @@ module Request = struct
         ; limit : int
         }
     | Network of
-        { failed_only : bool
+        { id : string option
+        ; failed_only : bool
         ; since_last : bool
         ; limit : int
+        ; out_path : string option
+        ; js : string option
         }
     | Downloads of
         { id : string option
@@ -176,12 +179,16 @@ module Request = struct
           ; "since_last", `Bool since_last
           ; "limit", `Int limit
           ] )
-      | Network { failed_only; since_last; limit } ->
+      | Network { id; failed_only; since_last; limit; out_path; js } ->
         ( "network"
-        , [ "failed_only", `Bool failed_only
-          ; "since_last", `Bool since_last
-          ; "limit", `Int limit
-          ] )
+        , List.filter_opt
+            [ opt_string "id" id
+            ; Some ("failed_only", `Bool failed_only)
+            ; Some ("since_last", `Bool since_last)
+            ; Some ("limit", `Int limit)
+            ; opt_string "out_path" out_path
+            ; opt_string "js" js
+            ] )
       | Downloads { id; cancel; since_last; wait; count; timeout_ms; limit; out_path } ->
         ( "downloads"
         , List.filter_opt
@@ -412,10 +419,13 @@ module Request = struct
          let%bind limit = int_field ~default:50 fields "limit" in
          Ok (Console { level; since_last; limit })
        | "network" ->
+         let%bind id = opt_string_field fields "id" in
          let%bind failed_only = bool_field ~default:false fields "failed_only" in
          let%bind since_last = bool_field ~default:false fields "since_last" in
          let%bind limit = int_field ~default:50 fields "limit" in
-         Ok (Network { failed_only; since_last; limit })
+         let%bind out_path = opt_string_field fields "out_path" in
+         let%bind js = opt_string_field fields "js" in
+         Ok (Network { id; failed_only; since_last; limit; out_path; js })
        | "downloads" ->
          let%bind id = opt_string_field fields "id" in
          let%bind cancel = opt_string_field fields "cancel" in

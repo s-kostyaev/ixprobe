@@ -1492,10 +1492,11 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
   in
   let dialog_blocked =
     match req with
-    | Ping | Host_status | Host_shutdown | Status | Dialog _ | Console _ | Network _
-    | Downloads _ | Close _ | Handoff _ | Resume _ | Render _ -> false
+    | Ping | Host_status | Host_shutdown | Status | Dialog _ | Console _
+    | Network { js = None; _ } | Downloads _ | Close _ | Handoff _ | Resume _ | Render _ -> false
     | Open _ | Reload | Resize _ | Snapshot _ | Inspect _ | Click _ | Fill _
-    | Upload _ | Press _ | Scroll _ | Eval _ | Check | Screenshot _ -> true
+    | Upload _ | Press _ | Scroll _ | Eval _ | Check | Screenshot _
+    | Network { js = Some _; _ } -> true
   in
   match if dialog_blocked then check_no_open_dialog st else Ok () with
   | Error (d, c, m, next) -> err ?next d c m
@@ -2505,20 +2506,272 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
              ; "entries", `List items
              ])
          ())
-  | Network { failed_only; since_last; limit } ->
-    let limit = Int.clamp_exn limit ~min:1 ~max:200 in
-    let total, items =
-      Ixprobe_cdp.Events.network_list st.events ~failed_only ~since_last ~limit
-    in
-    Deferred.return
-      (Ixprobe_core.Envelope.success
-         ~result:
-           (`Assoc
-             [ "total", `Int total
-             ; "returned", `Int (List.length items)
-             ; "entries", `List items
-             ])
-         ())
+  | Network { id; failed_only; since_last; limit; out_path; js } ->
+    (match id with
+     | None ->
+       let limit = Int.clamp_exn limit ~min:1 ~max:200 in
+       let total, items =
+         Ixprobe_cdp.Events.network_list st.events ~failed_only ~since_last ~limit
+       in
+       Deferred.return
+         (Ixprobe_core.Envelope.success
+            ~result:
+              (`Assoc
+                [ "total", `Int total
+                ; "returned", `Int (List.length items)
+                ; "entries", `List items
+                ])
+            ())
+     | Some target_id ->
+       (match Ixprobe_cdp.Events.find_network st.events target_id with
+        | None ->
+          err
+            ~next:(sprintf "ixprobe network --session %s" slug_s)
+            Ixprobe_core.Error_domain.Contract
+            "UNKNOWN_NETWORK_ID"
+            (sprintf "Unknown network request id %S." target_id)
+        | Some entry ->
+          let%bind post_data_opt =
+            match entry.post_data with
+            | Some _ as pd -> Deferred.return pd
+            | None when entry.has_post_data ->
+              (match%map
+                 page_call
+                   st
+                   ~method_:"Network.getRequestPostData"
+                   ~params:(`Assoc [ "requestId", `String entry.request_id ])
+               with
+               | Ok (`Assoc pf) -> string_field pf "postData"
+               | _ -> None)
+            | None -> Deferred.return None
+          in
+          let%bind body_raw_opt, base64_encoded, body_error =
+            match%map
+              page_call
+                st
+                ~method_:"Network.getResponseBody"
+                ~params:(`Assoc [ "requestId", `String entry.request_id ])
+            with
+            | Ok (`Assoc bf) ->
+              let b = string_field bf "body" |> Option.value ~default:"" in
+              let b64 = bool_field bf "base64Encoded" |> Option.value ~default:false in
+              let decoded =
+                if b64
+                then Ixprobe_core.Base64.decode b |> Result.ok |> Option.value ~default:b
+                else b
+              in
+              Some decoded, b64, None
+            | Ok _ -> None, false, Some "Unexpected Network.getResponseBody response."
+            | Error (_, _, msg) -> None, false, Some msg
+          in
+          let ext_for_mime mime =
+            let m = String.lowercase mime in
+            if String.is_substring m ~substring:"json"
+            then "json"
+            else if String.is_substring m ~substring:"html"
+            then "html"
+            else if String.is_substring m ~substring:"xml"
+            then "xml"
+            else if String.is_substring m ~substring:"javascript"
+            then "js"
+            else if String.is_substring m ~substring:"css"
+            then "css"
+            else if String.is_prefix m ~prefix:"text/"
+            then "txt"
+            else "bin"
+          in
+          let max_inline = 8192 in
+          let body_bytes = Option.value_map body_raw_opt ~default:0 ~f:String.length in
+          let body_truncated = body_bytes > max_inline in
+          let body_path_res =
+            match body_raw_opt, out_path with
+            | Some raw, Some dest ->
+              Or_error.try_with (fun () ->
+                Core_unix.mkdir_p ~perm:0o700 (Filename.dirname dest);
+                Out_channel.write_all dest ~data:raw;
+                Some dest)
+            | Some raw, None when body_truncated ->
+              Or_error.try_with (fun () ->
+                let dir = Paths.artifacts_dir ~slug:st.config.slug in
+                Core_unix.mkdir_p ~perm:0o700 dir;
+                let dest =
+                  Filename.concat
+                    dir
+                    (sprintf
+                       "network-%s-response.%s"
+                       entry.id
+                       (ext_for_mime entry.mime_type))
+                in
+                Out_channel.write_all dest ~data:raw;
+                Some dest)
+            | None, Some _ ->
+              Error
+                (Error.of_string
+                   (Option.value body_error ~default:"Response body is unavailable."))
+            | _ -> Ok None
+          in
+          (match body_path_res with
+           | Error e ->
+             err
+               Ixprobe_core.Error_domain.Target
+               "RESPONSE_BODY_UNAVAILABLE"
+               (Error.to_string_hum e)
+           | Ok body_path ->
+             let%bind js_result_res =
+               match js with
+               | None -> Deferred.return (Ok None)
+               | Some js_expr ->
+                 (match body_raw_opt with
+                  | None ->
+                    Deferred.return
+                      (Error
+                         ( Ixprobe_core.Error_domain.Target
+                         , "RESPONSE_BODY_UNAVAILABLE"
+                         , Option.value body_error ~default:"Response body is unavailable." ))
+                  | Some full_body ->
+                    (match%bind
+                       page_call
+                         st
+                         ~method_:"Runtime.evaluate"
+                         ~params:
+                           (`Assoc
+                             [ "expression", `String "globalThis"
+                             ; "returnByValue", `Bool false
+                             ])
+                     with
+                     | Error _ as e -> Deferred.return e
+                     | Ok (`Assoc gf) ->
+                       let oid_opt =
+                         match assoc_find gf "result" with
+                         | Some (`Assoc rf) -> string_field rf "objectId"
+                         | _ -> None
+                       in
+                       (match oid_opt with
+                        | None ->
+                          Deferred.return
+                            (Error
+                               ( Ixprobe_core.Error_domain.Protocol
+                               , "CDP_PROTOCOL_ERROR"
+                               , "Could not obtain globalThis objectId for --js evaluation." ))
+                        | Some object_id ->
+                          let fn_decl =
+                            sprintf
+                              "function(body, requestBody, status, mimeType) {\n\
+                                 const json = (() => { try { return JSON.parse(body); } catch (_) { return null; } })();\n\
+                                 return (%s);\n\
+                               }"
+                              js_expr
+                          in
+                          let args =
+                            [ `Assoc [ "value", `String full_body ]
+                            ; `Assoc
+                                [ ( "value"
+                                  , Option.value_map post_data_opt ~default:`Null ~f:(fun s ->
+                                      `String s) )
+                                ]
+                            ; `Assoc [ "value", `Int entry.status ]
+                            ; `Assoc [ "value", `String entry.mime_type ]
+                            ]
+                          in
+                          (match%map call_function_on ~object_id ~args st fn_decl with
+                           | Error _ as e -> e
+                           | Ok value ->
+                             let rendered = Yojson.Safe.to_string value in
+                             let bounded, trunc =
+                               if String.length rendered <= 16384
+                               then value, false
+                               else
+                                 ( `String
+                                     (Ixprobe_core.Utf8.truncate_bytes rendered ~max_bytes:16384)
+                                 , true )
+                             in
+                             Ok (Some (bounded, trunc))))
+                     | Ok _ ->
+                       Deferred.return
+                         (Error
+                            ( Ixprobe_core.Error_domain.Protocol
+                            , "CDP_PROTOCOL_ERROR"
+                            , "Unexpected Runtime.evaluate response." ))))
+             in
+             (match js_result_res with
+              | Error (d, c, m) -> err d c m
+              | Ok js_out ->
+                let post_preview_fields =
+                  match post_data_opt with
+                  | None -> []
+                  | Some pd ->
+                    let pd_trunc = String.length pd > max_inline in
+                    let pd_path =
+                      if pd_trunc
+                      then (
+                        let dir = Paths.artifacts_dir ~slug:st.config.slug in
+                        Core_unix.mkdir_p ~perm:0o700 dir;
+                        let p =
+                          Filename.concat dir (sprintf "network-%s-request.txt" entry.id)
+                        in
+                        Out_channel.write_all p ~data:pd;
+                        Some p)
+                      else None
+                    in
+                    List.filter_opt
+                      [ Some
+                          ( "post_data"
+                          , `String
+                              (Ixprobe_core.Utf8.truncate_bytes pd ~max_bytes:max_inline) )
+                      ; Some ("post_data_bytes", `Int (String.length pd))
+                      ; Some ("post_data_truncated", `Bool pd_trunc)
+                      ; Option.map pd_path ~f:(fun p -> "post_data_path", `String p)
+                      ]
+                in
+                let body_preview_fields =
+                  match body_raw_opt with
+                  | None ->
+                    List.filter_opt
+                      [ Option.map body_error ~f:(fun e -> "body_error", `String e) ]
+                  | Some raw ->
+                    let preview_opt =
+                      if base64_encoded && String.equal (ext_for_mime entry.mime_type) "bin"
+                      then None
+                      else
+                        Some (Ixprobe_core.Utf8.truncate_bytes raw ~max_bytes:max_inline)
+                    in
+                    List.filter_opt
+                      [ Option.map preview_opt ~f:(fun s -> "body", `String s)
+                      ; Some ("body_bytes", `Int body_bytes)
+                      ; Some ("body_truncated", `Bool body_truncated)
+                      ; Some ("base64_encoded", `Bool base64_encoded)
+                      ; Option.map body_path ~f:(fun p -> "body_path", `String p)
+                      ]
+                in
+                let js_fields =
+                  match js_out with
+                  | None -> []
+                  | Some (v, trunc) ->
+                    [ "js_value", v; "js_truncated", `Bool trunc ]
+                in
+                Deferred.return
+                  (Ixprobe_core.Envelope.success
+                     ~result:
+                       (`Assoc
+                         ([ "id", `String entry.id
+                          ; "seq", `Int entry.seq
+                          ; "method", `String entry.method_
+                          ; "url", `String entry.url
+                          ; "status", `Int entry.status
+                          ; "mime_type", `String entry.mime_type
+                          ; "failed", `Bool entry.failed
+                          ; "error", `String entry.error_text
+                          ; ( "request"
+                            , `Assoc
+                                ([ "headers", Ixprobe_cdp.Events.headers_to_yojson entry.request_headers ]
+                                 @ post_preview_fields) )
+                          ; ( "response"
+                            , `Assoc
+                                ([ "headers", Ixprobe_cdp.Events.headers_to_yojson entry.response_headers ]
+                                 @ body_preview_fields) )
+                          ]
+                          @ js_fields))
+                     ())))))
   | Downloads { id; cancel; since_last; wait; count; timeout_ms; limit; out_path } ->
     let limit = Int.clamp_exn limit ~min:1 ~max:200 in
     let count = Int.clamp_exn count ~min:1 ~max:200 in

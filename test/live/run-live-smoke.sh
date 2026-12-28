@@ -179,6 +179,13 @@ class H(http.server.BaseHTTPRequestHandler):
                     time.sleep(0.2)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+        elif self.path == "/api/fail":
+            b = b'{"error":"invalid_input","fields":["email","password"],"pad":"' + (b'x' * 9000) + b'"}'
+            self.send_response(422)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
         else:
             self.send_response(404)
             self.end_headers()
@@ -209,7 +216,7 @@ printf '%s\n' "$check_json" | jq -e '
 ' >/dev/null
 echo "   check sieve caught overflow, broken image, occlusion, missing label, and 404!"
 
-echo "2. Snapshot, click #good-btn, verify compound error delta..."
+echo "2. Snapshot, click #good-btn, verify compound error delta and network --id full body / --js..."
 "$BIN" snapshot --session live-bug >/dev/null
 click_json=$("$BIN" click "#good-btn" --session live-bug)
 printf '%s\n' "$click_json" | jq -e '
@@ -217,7 +224,20 @@ printf '%s\n' "$click_json" | jq -e '
   and .result.delta.new_console_errors >= 1
   and .result.delta.new_failed_requests >= 1
 ' >/dev/null
-echo "   compound delta captured console.error and 404 fetch!"
+fail_id=$(printf '%s\n' "$click_json" | jq -r '.result.delta.failed_request_previews[0].id')
+net_detail=$("$BIN" network --id "$fail_id" --js '({err: json.error, n: json.fields.length, pad_len: json.pad.length})' --session live-bug)
+printf '%s\n' "$net_detail" | jq -e '
+  .ok == true
+  and .result.status == 422
+  and .result.response.body_truncated == true
+  and (.result.response.body_path | type == "string")
+  and .result.js_value.err == "invalid_input"
+  and .result.js_value.n == 2
+  and .result.js_value.pad_len == 9000
+' >/dev/null
+body_path=$(printf '%s\n' "$net_detail" | jq -r '.result.response.body_path')
+[ -s "$body_path" ] && [ "$(jq -r '.error' "$body_path")" = "invalid_input" ]
+echo "   compound delta + network --id full body artifact + --js query passed!"
 
 echo "3. Inspect CSS & take annotated screenshot..."
 inspect_json=$("$BIN" inspect "#blocked-btn" --session live-bug)
