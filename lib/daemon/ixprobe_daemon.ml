@@ -2105,73 +2105,147 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
      | Ok () ->
        let prev_url = Ixprobe_cdp.Events.current_url st.events in
        let since_seq = Ixprobe_cdp.Events.seq st.events in
-       let%bind scroll_res =
+       let window_metrics_js ~before_sw ~before_sh =
+         sprintf
+           {|(() => {
+             const doc = document.scrollingElement || document.documentElement;
+             const sx = Math.round(window.scrollX);
+             const sy = Math.round(window.scrollY);
+             const vw = Math.round(window.innerWidth);
+             const vh = Math.round(window.innerHeight);
+             const sw = Math.round(doc ? doc.scrollWidth : vw);
+             const sh = Math.round(doc ? doc.scrollHeight : vh);
+             return {
+               x: sx,
+               y: sy,
+               viewport_width: vw,
+               viewport_height: vh,
+               scroll_width: sw,
+               scroll_height: sh,
+               scroll_height_before: %d,
+               grew: sh > %d || sw > %d,
+               at_top: sy <= 0,
+               at_bottom: sy + vh >= sh - 1,
+               at_left: sx <= 0,
+               at_right: sx + vw >= sw - 1
+             };
+           })()|}
+           before_sh
+           before_sh
+           before_sw
+       in
+       let element_metrics_js ~before_sw ~before_sh =
+         sprintf
+           {|function() {
+             const sx = Math.round(this.scrollLeft);
+             const sy = Math.round(this.scrollTop);
+             const vw = Math.round(this.clientWidth);
+             const vh = Math.round(this.clientHeight);
+             const sw = Math.round(this.scrollWidth);
+             const sh = Math.round(this.scrollHeight);
+             return {
+               x: sx,
+               y: sy,
+               viewport_width: vw,
+               viewport_height: vh,
+               scroll_width: sw,
+               scroll_height: sh,
+               scroll_height_before: %d,
+               grew: sh > %d || sw > %d,
+               at_top: sy <= 0,
+               at_bottom: sy + vh >= sh - 1,
+               at_left: sx <= 0,
+               at_right: sx + vw >= sw - 1
+             };
+           }|}
+           before_sh
+           before_sh
+           before_sw
+       in
+       let extract_before = function
+         | `Assoc f ->
+           let sw = int_field f "scroll_width" |> Option.value ~default:0 in
+           let sh = int_field f "scroll_height" |> Option.value ~default:0 in
+           sw, sh
+         | _ -> 0, 0
+       in
+       let%bind scroll_step_res =
          match target with
          | None ->
-           eval_value
-             ~await_promise:false
-             st
-             (sprintf
-                {|(() => {
-                  window.scrollBy(%d, %d);
-                  const doc = document.scrollingElement || document.documentElement;
-                  const sx = Math.round(window.scrollX);
-                  const sy = Math.round(window.scrollY);
-                  const vw = Math.round(window.innerWidth);
-                  const vh = Math.round(window.innerHeight);
-                  const sw = Math.round(doc ? doc.scrollWidth : vw);
-                  const sh = Math.round(doc ? doc.scrollHeight : vh);
-                  return {
-                    x: sx,
-                    y: sy,
-                    viewport_width: vw,
-                    viewport_height: vh,
-                    scroll_width: sw,
-                    scroll_height: sh,
-                    at_top: sy <= 0,
-                    at_bottom: sy + vh >= sh - 1,
-                    at_left: sx <= 0,
-                    at_right: sx + vw >= sw - 1
-                  };
-                })()|}
-                x
-                y)
+           (match%map
+              eval_value
+                ~await_promise:false
+                st
+                (sprintf
+                   {|(() => {
+                     const doc = document.scrollingElement || document.documentElement;
+                     const before_sw = Math.round(doc ? doc.scrollWidth : window.innerWidth);
+                     const before_sh = Math.round(doc ? doc.scrollHeight : window.innerHeight);
+                     window.scrollBy(%d, %d);
+                     return {
+                       x: Math.round(window.scrollX),
+                       y: Math.round(window.scrollY),
+                       scroll_width: before_sw,
+                       scroll_height: before_sh
+                     };
+                   })()|}
+                   x
+                   y)
+            with
+            | Error _ as e -> e
+            | Ok initial -> Ok (None, initial))
          | Some tgt ->
            (match%bind resolve_target_object_id st tgt with
             | Error _ as e -> Deferred.return e
             | Ok (object_id, _) ->
-              call_function_on
-                ~object_id
-                st
-                (sprintf
-                   {|function() {
-                     this.scrollBy(%d, %d);
-                     const sx = Math.round(this.scrollLeft);
-                     const sy = Math.round(this.scrollTop);
-                     const vw = Math.round(this.clientWidth);
-                     const vh = Math.round(this.clientHeight);
-                     const sw = Math.round(this.scrollWidth);
-                     const sh = Math.round(this.scrollHeight);
-                     return {
-                       x: sx,
-                       y: sy,
-                       viewport_width: vw,
-                       viewport_height: vh,
-                       scroll_width: sw,
-                       scroll_height: sh,
-                       at_top: sy <= 0,
-                       at_bottom: sy + vh >= sh - 1,
-                       at_left: sx <= 0,
-                       at_right: sx + vw >= sw - 1
-                     };
-                   }|}
-                   x
-                   y))
+              (match%map
+                 call_function_on
+                   ~object_id
+                   st
+                   (sprintf
+                      {|function() {
+                        const before_sw = Math.round(this.scrollWidth);
+                        const before_sh = Math.round(this.scrollHeight);
+                        this.scrollBy(%d, %d);
+                        return {
+                          x: Math.round(this.scrollLeft),
+                          y: Math.round(this.scrollTop),
+                          scroll_width: before_sw,
+                          scroll_height: before_sh
+                        };
+                      }|}
+                      x
+                      y)
+               with
+               | Error _ as e -> e
+               | Ok initial -> Ok (Some object_id, initial)))
        in
-       (match scroll_res with
+       (match scroll_step_res with
         | Error (d, c, m) -> err d c m
-        | Ok pos ->
+        | Ok (target_oid_opt, initial) ->
+          let before_sw, before_sh = extract_before initial in
           let%bind () = settle_page st in
+          let%bind pos =
+            match target_oid_opt with
+            | None ->
+              (match%map
+                 eval_value
+                   ~await_promise:false
+                   st
+                   (window_metrics_js ~before_sw ~before_sh)
+               with
+               | Ok p -> p
+               | Error _ -> initial)
+            | Some object_id ->
+              (match%map
+                 call_function_on
+                   ~object_id
+                   st
+                   (element_metrics_js ~before_sw ~before_sh)
+               with
+               | Ok p -> p
+               | Error _ -> initial)
+          in
           action_envelope
             st
             ~action:"scroll"

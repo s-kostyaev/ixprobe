@@ -80,6 +80,7 @@ FILES_HTML = """<!doctype html>
   <a id="dl-link" href="/download/hello.txt" download="hello.txt">Download report</a>
   <a id="slow-dl-link" href="/download/slow.bin" download="slow.bin">Download huge</a>
   <div style="height: 2200px;">Tall spacer</div>
+  <div id="feed"></div>
   <div id="bottom-marker">BOTTOM</div>
   <script>
     async function showFiles(input) {
@@ -91,6 +92,19 @@ FILES_HTML = """<!doctype html>
     }
     document.getElementById("single-file").addEventListener("change", (e) => showFiles(e.target));
     document.getElementById("multi-file").addEventListener("change", (e) => showFiles(e.target));
+    let feedLoaded = false;
+    window.addEventListener("scroll", () => {
+      const doc = document.scrollingElement || document.documentElement;
+      if (!feedLoaded && window.scrollY + window.innerHeight >= doc.scrollHeight - 20) {
+        feedLoaded = true;
+        fetch("/feed/more").then(r => r.text()).then(txt => {
+          const el = document.createElement("div");
+          el.style.height = "1500px";
+          el.textContent = txt;
+          document.getElementById("feed").appendChild(el);
+        });
+      }
+    });
   </script>
 </body>
 </html>"""
@@ -126,6 +140,14 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Disposition", 'attachment; filename="hello.txt"')
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        elif self.path == "/feed/more":
+            time.sleep(0.15)
+            b = b"MORE_FEED_ITEMS\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             self.wfile.write(b)
@@ -282,14 +304,23 @@ printf '%s\n' "$sc_mid" | jq -e '
   .ok == true
   and .result.position.y >= 500
   and .result.position.scroll_height > 2000
+  and .result.position.grew == false
   and .result.position.at_top == false
   and .result.position.at_bottom == false
+' >/dev/null
+sc_grow=$("$BIN" scroll --y 5000 --session live-files)
+printf '%s\n' "$sc_grow" | jq -e '
+  .ok == true
+  and .result.position.grew == true
+  and .result.position.at_bottom == false
+  and .result.position.scroll_height > .result.position.scroll_height_before
 ' >/dev/null
 sc_end=$("$BIN" scroll --y 5000 --session live-files)
 printf '%s\n' "$sc_end" | jq -e '
   .ok == true
+  and .result.position.grew == false
   and .result.position.at_bottom == true
-  and .result.position.y > 1000
+  and .result.position.y > 2000
 ' >/dev/null
 
 "$BIN" serve >/dev/null
