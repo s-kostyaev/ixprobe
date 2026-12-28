@@ -48,6 +48,7 @@ let run ~port_file =
   let listening_port = ref 0 in
   let download_dir = ref None in
   let last_clicked_object = ref "" in
+  let pending_dialog_click : (int * string option) option ref = ref None in
   let%bind server =
     Tcp.Server.create
       ~on_handler_error:`Ignore
@@ -173,6 +174,27 @@ let run ~port_file =
                         ]);
                     send_cdp_result writer ~id (`Assoc [])
                   | "DOM.setFileInputFiles" ->
+                    send_cdp_result writer ~id ?session_id:sid (`Assoc [])
+                  | "Page.handleJavaScriptDialog" ->
+                    let accept =
+                      match assoc_find params "accept" with
+                      | Some (`Bool b) -> b
+                      | _ -> true
+                    in
+                    let prompt_text = string_field params "promptText" in
+                    send_cdp_event
+                      writer
+                      ?session_id:sid
+                      ~method_:"Page.javascriptDialogClosed"
+                      (`Assoc
+                        [ "result", `Bool accept
+                        ; "userInput", `String prompt_text
+                        ]);
+                    (match !pending_dialog_click with
+                     | Some (cid, csid) ->
+                       pending_dialog_click := None;
+                       send_cdp_result writer ~id:cid ?session_id:csid (`Assoc [])
+                     | None -> ());
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [])
                   | "Page.navigate" ->
                     let u = string_field params "url" in
@@ -393,6 +415,22 @@ let run ~port_file =
                             ; "receivedBytes", `Int 1024
                             ; "state", `String "inProgress"
                             ]))
+                      else if String.equal !last_clicked_object "obj-confirm"
+                      then (
+                        (* Mirror real Chrome: hold Input.dispatchMouseEvent until
+                           Page.handleJavaScriptDialog is invoked. *)
+                        pending_dialog_click := Some (id, sid);
+                        send_cdp_event
+                          writer
+                          ?session_id:sid
+                          ~method_:"Page.javascriptDialogOpening"
+                          (`Assoc
+                            [ "url", `String !current_url
+                            ; "message", `String "Delete item?"
+                            ; "type", `String "confirm"
+                            ; "hasBrowserHandler", `Bool true
+                            ; "defaultPrompt", `String ""
+                            ]))
                       else (
                         send_cdp_event
                           writer
@@ -423,7 +461,8 @@ let run ~port_file =
                           ?session_id:sid
                           ~method_:"Network.loadingFinished"
                           (`Assoc [ "requestId", `String "req-1" ])));
-                    send_cdp_result writer ~id ?session_id:sid (`Assoc [])
+                    if not (Option.is_some !pending_dialog_click)
+                    then send_cdp_result writer ~id ?session_id:sid (`Assoc [])
                   | "Runtime.evaluate" ->
                     let expr = string_field params "expression" in
                     if String.is_prefix expr ~prefix:"document.querySelector("
@@ -435,6 +474,8 @@ let run ~port_file =
                         then Some "obj-multi-dl"
                         else if String.is_substring expr ~substring:"#slow-download-btn"
                         then Some "obj-slow-dl"
+                        else if String.is_substring expr ~substring:"#confirm-btn"
+                        then Some "obj-confirm"
                         else if String.is_substring expr ~substring:"#download-btn"
                         then Some "obj-dl"
                         else None

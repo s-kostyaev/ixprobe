@@ -119,6 +119,7 @@ let%expect_test "Protocol request JSON roundtrip" =
         }
     ; Resume { headless = true }
     ; Click { target = "e2" }
+    ; Dialog { accept = true; prompt_text = Some "Ada" }
     ; Upload { target = "#file-input"; files = [ "/tmp/a.txt"; "/tmp/b.txt" ] }
     ; Downloads
         { id = Some "d1"
@@ -158,6 +159,7 @@ let%expect_test "Protocol request JSON roundtrip" =
     | Ok _ -> print_endline "bad-session"
     | Error e -> printf "err: %s\n" e);
   [%expect {|
+    ok
     ok
     ok
     ok

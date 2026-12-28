@@ -176,6 +176,7 @@ Commands:
 - `ixprobe upload <ref|css> <file>... [--session S]` — attaches one or more local files to an `<input type="file">` via CDP `DOM.setFileInputFiles` (validating file existence and `multiple` support) and returns the standard compound action delta.
 - `ixprobe press <key> [--target <ref|css>] [--session S]`
 - `ixprobe scroll [--x N] [--y N] [--target <ref|css>] [--session S]`
+- `ixprobe dialog <accept|dismiss> [--prompt-text TEXT] [--session S]` — handles an open JavaScript `alert`/`confirm`/`prompt`/`beforeunload` dialog via CDP `Page.handleJavaScriptDialog`. Triggering actions race against `Page.javascriptDialogOpening` so dialogs never deadlock the CLI, and subsequent page commands fail fast with `DIALOG_OPEN`.
 - `ixprobe eval <js> [--session S]`
 - `ixprobe check [--session S]`
 - `ixprobe console [--session S] [--level error|warn|all] [--since-last] [--limit N]`

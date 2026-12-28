@@ -54,6 +54,10 @@ module Request = struct
         ; y : int
         ; target : string option
         }
+    | Dialog of
+        { accept : bool
+        ; prompt_text : string option
+        }
     | Eval of { js : string }
     | Check
     | Console of
@@ -160,6 +164,10 @@ module Request = struct
         ( "scroll"
         , List.filter_opt
             [ Some ("x", `Int x); Some ("y", `Int y); opt_string "target" target ] )
+      | Dialog { accept; prompt_text } ->
+        ( "dialog"
+        , List.filter_opt
+            [ Some ("accept", `Bool accept); opt_string "prompt_text" prompt_text ] )
       | Eval { js } -> "eval", [ "js", `String js ]
       | Check -> "check", []
       | Console { level; since_last; limit } ->
@@ -385,6 +393,10 @@ module Request = struct
          let%bind y = int_field ~default:0 fields "y" in
          let%bind target = opt_string_field fields "target" in
          Ok (Scroll { x; y; target })
+       | "dialog" ->
+         let%bind accept = bool_field ~default:true fields "accept" in
+         let%bind prompt_text = opt_string_field fields "prompt_text" in
+         Ok (Dialog { accept; prompt_text })
        | "eval" ->
          let%bind js = req_string fields "js" in
          Ok (Eval { js })

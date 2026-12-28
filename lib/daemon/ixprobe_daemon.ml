@@ -191,19 +191,22 @@ let eval_value ?(await_promise = true) st expression =
 ;;
 
 let current_url_and_title st =
-  let%bind url =
-    match%map eval_value ~await_promise:false st "location.href" with
-    | Ok (`String u) when not (String.is_empty u) ->
-      Ixprobe_cdp.Events.set_current_url st.events u;
-      u
-    | _ -> Ixprobe_cdp.Events.current_url st.events
-  in
-  let%map title =
-    match%map eval_value ~await_promise:false st "document.title || ''" with
-    | Ok (`String t) -> t
-    | _ -> ""
-  in
-  url, title
+  if Option.is_some (Ixprobe_cdp.Events.open_dialog st.events)
+  then Deferred.return (Ixprobe_cdp.Events.current_url st.events, "")
+  else (
+    let%bind url =
+      match%map eval_value ~await_promise:false st "location.href" with
+      | Ok (`String u) when not (String.is_empty u) ->
+        Ixprobe_cdp.Events.set_current_url st.events u;
+        u
+      | _ -> Ixprobe_cdp.Events.current_url st.events
+    in
+    let%map title =
+      match%map eval_value ~await_promise:false st "document.title || ''" with
+      | Ok (`String t) -> t
+      | _ -> ""
+    in
+    url, title)
 ;;
 
 let apply_viewport st (vp : Ixprobe_core.Viewport.t) =
@@ -357,6 +360,7 @@ let stop_browser st =
   st.cdp <- None;
   st.target_session_id <- None;
   Hashtbl.clear st.refs;
+  Ixprobe_cdp.Events.clear_open_dialog st.events;
   match st.browser with
   | None ->
     (match cdp with
@@ -447,40 +451,80 @@ let ensure_browser ?initial_url ?headed_override st =
                 attach_target_on_client st client ~ws_url))))
 ;;
 
+let race_with_dialog st d =
+  Deferred.choose
+    [ Deferred.choice d (fun r -> `Done r)
+    ; Deferred.choice (Ixprobe_cdp.Events.wait_dialog_opened st.events) (fun dlg ->
+        `Dialog dlg)
+    ]
+;;
+
+let check_no_open_dialog st =
+  match Ixprobe_cdp.Events.open_dialog st.events with
+  | None -> Ok ()
+  | Some d ->
+    let slug_s = Ixprobe_core.Slug.to_string st.config.slug in
+    Error
+      ( Ixprobe_core.Error_domain.Contract
+      , "DIALOG_OPEN"
+      , sprintf
+          "A JavaScript %s dialog is open (%S). Handle it with `ixprobe dialog accept` or `ixprobe dialog dismiss` first."
+          d.kind
+          d.message
+      , Some (sprintf "ixprobe dialog accept --session %s" slug_s) )
+;;
+
 let settle_page ?(max_wait_ms = 4000) st =
-  let%bind () = Clock.after (Time_float.Span.of_ms 150.) in
-  let now0 = Time_float.now () in
-  let deadline = Time_float.add now0 (Time_float.Span.of_ms (Float.of_int max_wait_ms)) in
-  let dl_deadline =
-    Time_float.add now0 (Time_float.Span.of_ms (Float.of_int (Int.min max_wait_ms 1500)))
-  in
-  let rec loop quiet_ticks =
-    let now = Time_float.now () in
-    if Time_float.( >= ) now deadline
-    then return ()
-    else (
-      let inflight = Ixprobe_cdp.Events.inflight_count st.events in
-      let dl_in_progress =
-        Time_float.( < ) now dl_deadline
-        && Ixprobe_cdp.Events.in_progress_downloads_count st.events > 0
-      in
-      let%bind ready =
-        match%map eval_value ~await_promise:false st "document.readyState" with
-        | Ok (`String "complete") -> true
-        | _ -> false
-      in
-      if inflight = 0 && (not dl_in_progress) && ready
-      then
-        if quiet_ticks >= 1
+  if Option.is_some (Ixprobe_cdp.Events.open_dialog st.events)
+  then return ()
+  else (
+    let%bind () =
+      match%map
+        Deferred.choose
+          [ Deferred.choice (Clock.after (Time_float.Span.of_ms 150.)) (fun () -> ())
+          ; Deferred.choice (Ixprobe_cdp.Events.wait_dialog_opened st.events) (fun _ -> ())
+          ]
+      with
+      | () -> ()
+    in
+    let now0 = Time_float.now () in
+    let deadline = Time_float.add now0 (Time_float.Span.of_ms (Float.of_int max_wait_ms)) in
+    let dl_deadline =
+      Time_float.add now0 (Time_float.Span.of_ms (Float.of_int (Int.min max_wait_ms 1500)))
+    in
+    let rec loop quiet_ticks =
+      if Option.is_some (Ixprobe_cdp.Events.open_dialog st.events)
+      then return ()
+      else (
+        let now = Time_float.now () in
+        if Time_float.( >= ) now deadline
         then return ()
         else (
-          let%bind () = Clock.after (Time_float.Span.of_ms 75.) in
-          loop (quiet_ticks + 1))
-      else (
-        let%bind () = Clock.after (Time_float.Span.of_ms 75.) in
-        loop 0))
-  in
-  loop 0
+          let inflight = Ixprobe_cdp.Events.inflight_count st.events in
+          let dl_in_progress =
+            Time_float.( < ) now dl_deadline
+            && Ixprobe_cdp.Events.in_progress_downloads_count st.events > 0
+          in
+          let%bind ready =
+            match%map race_with_dialog st (eval_value ~await_promise:false st "document.readyState") with
+            | `Dialog _ -> true
+            | `Done (Ok (`String "complete")) -> true
+            | `Done _ -> false
+          in
+          if Option.is_some (Ixprobe_cdp.Events.open_dialog st.events)
+          then return ()
+          else if inflight = 0 && (not dl_in_progress) && ready
+          then
+            if quiet_ticks >= 1
+            then return ()
+            else (
+              let%bind () = Clock.after (Time_float.Span.of_ms 75.) in
+              loop (quiet_ticks + 1))
+          else (
+            let%bind () = Clock.after (Time_float.Span.of_ms 75.) in
+            loop 0)))
+    in
+    loop 0)
 ;;
 
 let is_ref_token s =
@@ -693,6 +737,14 @@ let profile_mode_string st =
 let action_envelope st ~action ~prev_url ~since_seq ?(extra = []) () =
   let%map url, title = current_url_and_title st in
   let delta = Ixprobe_cdp.Events.delta_since st.events ~since_seq in
+  let slug_s = Ixprobe_core.Slug.to_string st.config.slug in
+  let dialog_extra, next =
+    match Ixprobe_cdp.Events.open_dialog st.events with
+    | Some d ->
+      ( [ "dialog_open", Ixprobe_cdp.Events.dialog_to_yojson d ]
+      , Some (sprintf "ixprobe dialog accept --session %s" slug_s) )
+    | None -> [], None
+  in
   let base =
     [ "action", `String action
     ; "url", `String url
@@ -701,9 +753,10 @@ let action_envelope st ~action ~prev_url ~since_seq ?(extra = []) () =
     ; "title", `String title
     ; "delta", delta
     ]
+    @ dialog_extra
     @ extra
   in
-  Ixprobe_core.Envelope.success ~result:(`Assoc base) ()
+  Ixprobe_core.Envelope.success ?next ~result:(`Assoc base) ()
 ;;
 
 let version_string = "0.2.0"
@@ -1437,6 +1490,16 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
     in
     Deferred.return (Ixprobe_core.Envelope.failure ?next ~domain ~code ~message ())
   in
+  let dialog_blocked =
+    match req with
+    | Ping | Host_status | Host_shutdown | Status | Dialog _ | Console _ | Network _
+    | Downloads _ | Close _ | Handoff _ | Resume _ | Render _ -> false
+    | Open _ | Reload | Resize _ | Snapshot _ | Inspect _ | Click _ | Fill _
+    | Upload _ | Press _ | Scroll _ | Eval _ | Check | Screenshot _ -> true
+  in
+  match if dialog_blocked then check_no_open_dialog st else Ok () with
+  | Error (d, c, m, next) -> err ?next d c m
+  | Ok () ->
   match req with
   | Ping ->
     Deferred.return
@@ -1480,8 +1543,12 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
       ; "failed_requests", `Int (List.length net_errs)
       ]
       @
-      match handoff_window_open with
-      | Some b -> [ "handoff_window_open", `Bool b ]
+      (match handoff_window_open with
+       | Some b -> [ "handoff_window_open", `Bool b ]
+       | None -> [])
+      @
+      match Ixprobe_cdp.Events.open_dialog st.events with
+      | Some d -> [ "dialog_open", Ixprobe_cdp.Events.dialog_to_yojson d ]
       | None -> []
     in
     Ixprobe_core.Envelope.success ~result:(`Assoc base_fields) ()
@@ -1524,10 +1591,24 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
         let since_seq = Ixprobe_cdp.Events.seq st.events in
         Hashtbl.clear st.refs;
         (match%bind
-           page_call st ~method_:"Page.navigate" ~params:(`Assoc [ "url", `String url ])
+           race_with_dialog
+             st
+             (page_call st ~method_:"Page.navigate" ~params:(`Assoc [ "url", `String url ]))
          with
-         | Error (d, c, m) -> err d c m
-         | Ok (`Assoc fields) ->
+         | `Done (Error (d, c, m)) -> err d c m
+         | `Dialog _ ->
+           action_envelope
+             st
+             ~action:"open"
+             ~prev_url
+             ~since_seq
+             ~extra:
+               [ "session", `String slug_s
+               ; "mode", `String (mode_string st)
+               ; "viewport", Ixprobe_core.Viewport.to_yojson st.viewport
+               ]
+             ()
+         | `Done (Ok (`Assoc fields)) ->
            (match string_field fields "errorText" with
             | Some et when not (String.is_empty et) ->
               err Ixprobe_core.Error_domain.Target "NAVIGATION_FAILED" et
@@ -1544,7 +1625,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                   ; "viewport", Ixprobe_core.Viewport.to_yojson st.viewport
                   ]
                 ())
-         | Ok _ ->
+         | `Done (Ok _) ->
            let%bind () = settle_page st in
            action_envelope st ~action:"open" ~prev_url ~since_seq ()))
   | Reload ->
@@ -1554,9 +1635,12 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
        let prev_url = Ixprobe_cdp.Events.current_url st.events in
        let since_seq = Ixprobe_cdp.Events.seq st.events in
        Hashtbl.clear st.refs;
-       (match%bind page_call st ~method_:"Page.reload" ~params:(`Assoc []) with
-        | Error (d, c, m) -> err d c m
-        | Ok _ ->
+       (match%bind
+          race_with_dialog st (page_call st ~method_:"Page.reload" ~params:(`Assoc []))
+        with
+        | `Done (Error (d, c, m)) -> err d c m
+        | `Dialog _ -> action_envelope st ~action:"reload" ~prev_url ~since_seq ()
+        | `Done (Ok _) ->
           let%bind () = settle_page st in
           action_envelope st ~action:"reload" ~prev_url ~since_seq ()))
   | Resize vp ->
@@ -1931,9 +2015,17 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
           (match%bind element_center st ~object_id with
            | Error (d, c, m) -> err d c m
            | Ok (x, y) ->
-             (match%bind dispatch_click st ~x ~y with
-              | Error (d, c, m) -> err d c m
-              | Ok () ->
+             (match%bind race_with_dialog st (dispatch_click st ~x ~y) with
+              | `Done (Error (d, c, m)) -> err d c m
+              | `Dialog _ ->
+                action_envelope
+                  st
+                  ~action:"click"
+                  ~prev_url
+                  ~since_seq
+                  ~extra:[ "target", `String target ]
+                  ()
+              | `Done (Ok ()) ->
                 let%bind () = settle_page st in
                 action_envelope
                   st
@@ -2088,9 +2180,17 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
        (match focus_res with
         | Error (d, c, m) -> err d c m
         | Ok () ->
-          (match%bind dispatch_key st ~key with
-           | Error (d, c, m) -> err d c m
-           | Ok () ->
+          (match%bind race_with_dialog st (dispatch_key st ~key) with
+           | `Done (Error (d, c, m)) -> err d c m
+           | `Dialog _ ->
+             action_envelope
+               st
+               ~action:"press"
+               ~prev_url
+               ~since_seq
+               ~extra:[ "key", `String key ]
+               ()
+           | `Done (Ok ()) ->
              let%bind () = settle_page st in
              action_envelope
                st
@@ -2253,23 +2353,83 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
             ~since_seq
             ~extra:[ "position", pos ]
             ()))
+  | Dialog { accept; prompt_text } ->
+    (match%bind ensure_browser st with
+     | Error (d, c, m) -> err d c m
+     | Ok () ->
+       (match Ixprobe_cdp.Events.open_dialog st.events with
+        | None ->
+          err
+            Ixprobe_core.Error_domain.Contract
+            "NO_DIALOG_OPEN"
+            "No JavaScript dialog is currently open."
+        | Some dlg ->
+          let prev_url = Ixprobe_cdp.Events.current_url st.events in
+          let since_seq = Ixprobe_cdp.Events.seq st.events in
+          let params =
+            `Assoc
+              (List.filter_opt
+                 [ Some ("accept", `Bool accept)
+                 ; (if accept
+                    then Option.map prompt_text ~f:(fun t -> "promptText", `String t)
+                    else None)
+                 ])
+          in
+          (match%bind
+             page_call st ~method_:"Page.handleJavaScriptDialog" ~params
+           with
+           | Error (d, c, m) -> err d c m
+           | Ok _ ->
+             let%bind _ =
+               Ixprobe_cdp.Events.wait_dialog_closed
+                 st.events
+                 ~timeout:(Time_float.Span.of_ms 1000.)
+             in
+             (match Ixprobe_cdp.Events.open_dialog st.events with
+              | Some cur when cur.seq = dlg.seq ->
+                Ixprobe_cdp.Events.clear_open_dialog st.events
+              | _ -> ());
+             let%bind () = settle_page st in
+             action_envelope
+               st
+               ~action:"dialog"
+               ~prev_url
+               ~since_seq
+               ~extra:
+                 ([ "accepted", `Bool accept
+                  ; "dialog_type", `String dlg.kind
+                  ; "message", `String dlg.message
+                  ]
+                  @
+                  if accept
+                  then
+                    Option.value_map prompt_text ~default:[] ~f:(fun t ->
+                      [ "prompt_text", `String t ])
+                  else [])
+               ())))
   | Eval { js } ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m
      | Ok () ->
-       (match%map eval_value st js with
-        | Error (d, c, m) -> Ixprobe_core.Envelope.failure ~domain:d ~code:c ~message:m ()
-        | Ok value ->
+       let prev_url = Ixprobe_cdp.Events.current_url st.events in
+       let since_seq = Ixprobe_cdp.Events.seq st.events in
+       (match%bind race_with_dialog st (eval_value st js) with
+        | `Dialog _ ->
+          action_envelope st ~action:"eval" ~prev_url ~since_seq ()
+        | `Done (Error (d, c, m)) ->
+          Deferred.return (Ixprobe_core.Envelope.failure ~domain:d ~code:c ~message:m ())
+        | `Done (Ok value) ->
           let rendered = Yojson.Safe.to_string value in
           let bounded_value, truncated =
             if String.length rendered <= 16384
             then value, false
             else `String (Ixprobe_core.Utf8.truncate_bytes rendered ~max_bytes:16384), true
           in
-          Ixprobe_core.Envelope.success
-            ~result:
-              (`Assoc [ "value", bounded_value; "truncated", `Bool truncated ])
-            ()))
+          Deferred.return
+            (Ixprobe_core.Envelope.success
+               ~result:
+                 (`Assoc [ "value", bounded_value; "truncated", `Bool truncated ])
+               ())))
   | Check ->
     (match%bind ensure_browser st with
      | Error (d, c, m) -> err d c m

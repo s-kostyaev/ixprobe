@@ -54,7 +54,12 @@ base64 stdout, and preserves auth state in persistent per-session profiles.
    ixprobe network --failed --since-last [--session <name>]
    ixprobe downloads [--id d1] [--wait] [--count N] [--since-last] [--out ./file.csv] [--session <name>]
    ixprobe downloads --cancel d2 [--session <name>]
+   ixprobe dialog <accept|dismiss> [--prompt-text "text"] [--session <name>]
    ```
+   If an action opens a JavaScript `alert`/`confirm`/`prompt`/`beforeunload`
+   dialog, `ixprobe` returns immediately with `dialog_open` (never deadlocking);
+   handle it with `ixprobe dialog accept|dismiss` before running further page
+   commands.
    Each download gets a short session ID (`d1`, `d2`, … alongside Chrome's `guid`)
    and is saved under `<state-dir>/sessions/<name>/downloads/` with a sanitized
    filename. Pass `--id d1` to inspect, wait for, or copy a specific download,
