@@ -95,6 +95,33 @@ Screenshot writes a PNG file with SHA-256 and supports --annotate:
 
   $ test -s "$PWD/shot.png"
 
+Upload attaches local files to <input type="file"> and rejects invalid targets/paths:
+
+  $ printf 'hello upload\n' > "$PWD/sample.txt"
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe upload "#file-input" "$PWD/missing.txt" --session demo | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"FILE_NOT_FOUND"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe upload e2 "$PWD/sample.txt" --session demo | jq -c '{ok, domain: .error.domain, code: .error.code}'
+  {"ok":false,"domain":"contract","code":"NOT_A_FILE_INPUT"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe upload "#file-input" "$PWD/sample.txt" --session demo | jq -c '{ok, action: .result.action, target: .result.target, count: .result.count}'
+  {"ok":true,"action":"upload","target":"#file-input","count":1}
+
+Downloads appear in action deltas and can be listed, filtered, and copied via --out:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click "#download-btn" --session demo | jq -c '{ok, new_dls: .result.delta.new_downloads, name: .result.delta.download_previews[0].filename, state: .result.delta.download_previews[0].state}'
+  {"ok":true,"new_dls":1,"name":"report.csv","state":"completed"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --since-last --out "$PWD/exported.csv" | jq -c '{ok, returned: .result.returned, name: .result.entries[0].filename, saved_ok: (.result.saved_to | endswith("exported.csv"))}'
+  {"ok":true,"returned":1,"name":"report.csv","saved_ok":true}
+
+  $ cat "$PWD/exported.csv"
+  col1,col2
+  1,2
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe downloads --session demo --since-last | jq -c '{ok, returned: .result.returned}'
+  {"ok":true,"returned":0}
+
 Handoff and resume transition session state cleanly:
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe handoff --session demo --url http://localhost:5173/login --reason "Sign in required" | jq -c '{ok, state: .result.state, url: .result.url, has_next: (.next | contains("ixprobe resume --session demo"))}'
@@ -144,6 +171,14 @@ Render works ephemerally, with --session, and enforces --public-only SSRF guard:
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://localhost:5173/article --session beta --rendered-dom "$PWD/r-sess.html" --metadata "$PWD/m-sess.json" | jq -c '{ok, status: .result.status, cls: .result.classification, session: .result.session}'
   {"ok":true,"status":200,"cls":"content","session":"beta"}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --stop | jq -c '{ok, host: .result.host, stopped: .result.stopped}'
+  {"ok":true,"host":true,"stopped":true}
+
+Immediate restart after `serve --stop` succeeds without a lock race:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --cdp "http://127.0.0.1:$PORT" | jq -c '{ok, host: .result.host, stay_alive: .result.stay_alive}'
+  {"ok":true,"host":true,"stay_alive":true}
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --stop | jq -c '{ok, host: .result.host, stopped: .result.stopped}'
   {"ok":true,"host":true,"stopped":true}

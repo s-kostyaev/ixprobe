@@ -41,6 +41,10 @@ module Request = struct
         { target : string
         ; value : string
         }
+    | Upload of
+        { target : string
+        ; files : string list
+        }
     | Press of
         { key : string
         ; target : string option
@@ -61,6 +65,13 @@ module Request = struct
         { failed_only : bool
         ; since_last : bool
         ; limit : int
+        }
+    | Downloads of
+        { since_last : bool
+        ; wait : bool
+        ; timeout_ms : int
+        ; limit : int
+        ; out_path : string option
         }
     | Screenshot of
         { out_path : string option
@@ -135,6 +146,11 @@ module Request = struct
       | Click { target } -> "click", [ "target", `String target ]
       | Fill { target; value } ->
         "fill", [ "target", `String target; "value", `String value ]
+      | Upload { target; files } ->
+        ( "upload"
+        , [ "target", `String target
+          ; "files", `List (List.map files ~f:(fun f -> `String f))
+          ] )
       | Press { key; target } ->
         "press", List.filter_opt [ Some ("key", `String key); opt_string "target" target ]
       | Scroll { x; y; target } ->
@@ -155,6 +171,15 @@ module Request = struct
           ; "since_last", `Bool since_last
           ; "limit", `Int limit
           ] )
+      | Downloads { since_last; wait; timeout_ms; limit; out_path } ->
+        ( "downloads"
+        , List.filter_opt
+            [ Some ("since_last", `Bool since_last)
+            ; Some ("wait", `Bool wait)
+            ; Some ("timeout_ms", `Int timeout_ms)
+            ; Some ("limit", `Int limit)
+            ; opt_string "out_path" out_path
+            ] )
       | Screenshot { out_path; full_page; selector; annotate } ->
         ( "screenshot"
         , List.filter_opt
@@ -328,6 +353,23 @@ module Request = struct
          let%bind target = req_string fields "target" in
          let%bind value = req_string fields "value" in
          Ok (Fill { target; value })
+       | "upload" ->
+         let%bind target = req_string fields "target" in
+         let%bind files =
+           match assoc_find fields "files" with
+           | Some (`List xs) ->
+             let parsed =
+               List.fold_result xs ~init:[] ~f:(fun acc item ->
+                 match item with
+                 | `String s when not (String.is_empty s) -> Ok (s :: acc)
+                 | _ -> Error "Field \"files\" must be a list of non-empty strings.")
+             in
+             Result.map parsed ~f:List.rev
+           | _ -> Error "Missing or invalid string list field \"files\"."
+         in
+         if List.is_empty files
+         then Error "Field \"files\" must contain at least one file path."
+         else Ok (Upload { target; files })
        | "press" ->
          let%bind key = req_string fields "key" in
          let%bind target = opt_string_field fields "target" in
@@ -356,6 +398,13 @@ module Request = struct
          let%bind since_last = bool_field ~default:false fields "since_last" in
          let%bind limit = int_field ~default:50 fields "limit" in
          Ok (Network { failed_only; since_last; limit })
+       | "downloads" ->
+         let%bind since_last = bool_field ~default:false fields "since_last" in
+         let%bind wait = bool_field ~default:false fields "wait" in
+         let%bind timeout_ms = int_field ~default:15000 fields "timeout_ms" in
+         let%bind limit = int_field ~default:50 fields "limit" in
+         let%bind out_path = opt_string_field fields "out_path" in
+         Ok (Downloads { since_last; wait; timeout_ms; limit; out_path })
        | "screenshot" ->
          let%bind out_path = opt_string_field fields "out_path" in
          let%bind full_page = bool_field ~default:false fields "full_page" in

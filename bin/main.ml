@@ -306,14 +306,14 @@ let handle_daemon_reply ~slug_s = function
       ()
 ;;
 
-let send_or_fail ~slug req =
+let send_or_fail ?timeout ~slug req =
   let slug_s = Ixprobe_core.Slug.to_string slug in
   if%bind host_alive ()
   then
-    Ixprobe_daemon.send_host_request ~session:slug_s req
+    Ixprobe_daemon.send_host_request ?timeout ~session:slug_s req
     >>= handle_daemon_reply ~slug_s
   else
-    Ixprobe_daemon.send_request ~slug req
+    Ixprobe_daemon.send_request ?timeout ~slug req
     >>= handle_daemon_reply ~slug_s
 ;;
 
@@ -621,6 +621,38 @@ let fill_command =
          send_or_fail ~slug (Ixprobe_protocol.Request.Fill { target; value })))
 ;;
 
+let upload_command =
+  Command.async
+    ~summary:"Attach one or more local files to an <input type=\"file\"> by ref or CSS selector."
+    (let%map_open.Command target = anon ("TARGET" %: string)
+     and files = anon (non_empty_sequence_as_list ("FILE" %: string))
+     and session = session_flag in
+     fun () ->
+       with_slug session (fun slug ->
+         let validated =
+           List.fold_result files ~init:[] ~f:(fun acc raw ->
+             let abs = resolve_absolute_path raw in
+             match Or_error.try_with (fun () -> Core_unix.stat abs) with
+             | Error _ ->
+               Error ("FILE_NOT_FOUND", sprintf "Upload file does not exist: %s" abs)
+             | Ok st ->
+               if Poly.equal st.st_kind Core_unix.S_REG
+               then Ok (abs :: acc)
+               else
+                 Error
+                   ( "INVALID_FILE_PATH"
+                   , sprintf "Upload path is not a regular file: %s" abs ))
+           |> Result.map ~f:List.rev
+         in
+         match validated with
+         | Error (code, message) ->
+           fail ~domain:Ixprobe_core.Error_domain.Contract ~code ~message ()
+         | Ok resolved_files ->
+           send_or_fail
+             ~slug
+             (Ixprobe_protocol.Request.Upload { target; files = resolved_files })))
+;;
+
 let press_command =
   Command.async
     ~summary:"Dispatch a keyboard key press."
@@ -710,6 +742,46 @@ let network_command =
          send_or_fail
            ~slug
            (Ixprobe_protocol.Request.Network { failed_only; since_last; limit })))
+;;
+
+let downloads_command =
+  Command.async
+    ~summary:"List, wait for, or copy files downloaded during the session."
+    (let%map_open.Command session = session_flag
+     and since_last =
+       flag
+         "--since-last"
+         no_arg
+         ~doc:"Show only downloads created or updated since the previous downloads query"
+     and wait =
+       flag
+         "--wait"
+         no_arg
+         ~doc:"Wait for active (or incoming) downloads to finish before returning"
+     and timeout_ms =
+       flag
+         "--timeout-ms"
+         (optional_with_default 15000 int)
+         ~doc:"MS Maximum wait time when --wait is set (default 15000)"
+     and limit =
+       flag "--limit" (optional_with_default 50 int) ~doc:"INT Max entries (1-200)"
+     and out_path =
+       flag
+         "--out"
+         (optional string)
+         ~doc:"PATH Copy the latest completed download to PATH (file or directory)"
+     in
+     fun () ->
+       with_slug session (fun slug ->
+         let out_path = Option.map out_path ~f:resolve_absolute_path in
+         let sock_timeout =
+           Time_float.Span.of_ms (Float.of_int (Int.max 60000 (timeout_ms + 15000)))
+         in
+         send_or_fail
+           ~timeout:sock_timeout
+           ~slug
+           (Ixprobe_protocol.Request.Downloads
+              { since_last; wait; timeout_ms; limit; out_path })))
 ;;
 
 let screenshot_command =
@@ -897,7 +969,44 @@ let close_command =
      in
      fun () ->
        with_slug session (fun slug ->
-         send_or_fail ~slug (Ixprobe_protocol.Request.Close { shutdown })))
+         let slug_s = Ixprobe_core.Slug.to_string slug in
+         let req = Ixprobe_protocol.Request.Close { shutdown } in
+         if%bind host_alive ()
+         then
+           Ixprobe_daemon.send_host_request ~session:slug_s req
+           >>= handle_daemon_reply ~slug_s
+         else (
+           match%bind Ixprobe_daemon.send_request ~slug req with
+           | Ok line ->
+             (match Or_error.try_with (fun () -> Yojson.Safe.from_string line) with
+              | Ok json ->
+                let kept_alive =
+                  match json with
+                  | `Assoc fields ->
+                    (match List.Assoc.find fields "result" ~equal:String.equal with
+                     | Some (`Assoc rf) ->
+                       (match List.Assoc.find rf "daemon_kept_alive" ~equal:String.equal with
+                        | Some (`Bool true) -> true
+                        | _ -> false)
+                     | _ -> false)
+                  | _ -> false
+                in
+                let%bind () =
+                  if kept_alive
+                  then return ()
+                  else
+                    Ixprobe_daemon.wait_lock_free
+                      ~lock_path:(Ixprobe_daemon.Paths.lock_path ~slug)
+                      ()
+                in
+                print_envelope_and_exit json
+              | Error _ ->
+                fail
+                  ~domain:Ixprobe_core.Error_domain.Protocol
+                  ~code:"INVALID_DAEMON_RESPONSE"
+                  ~message:"Daemon returned invalid JSON."
+                  ())
+           | (Error _ as err) -> handle_daemon_reply ~slug_s err)))
 ;;
 
 let daemon_command =
@@ -1023,7 +1132,13 @@ let serve_command =
          match%bind Ixprobe_daemon.send_host_request Ixprobe_protocol.Request.Host_shutdown with
          | Ok line ->
            (match Or_error.try_with (fun () -> Yojson.Safe.from_string line) with
-            | Ok json -> print_envelope_and_exit json
+            | Ok json ->
+              let%bind () =
+                Ixprobe_daemon.wait_lock_free
+                  ~lock_path:(Ixprobe_daemon.Paths.host_lock_path ())
+                  ()
+              in
+              print_envelope_and_exit json
             | Error _ ->
               fail
                 ~domain:Ixprobe_core.Error_domain.Protocol
@@ -1124,12 +1239,14 @@ let command =
     ; "inspect", inspect_command
     ; "click", click_command
     ; "fill", fill_command
+    ; "upload", upload_command
     ; "press", press_command
     ; "scroll", scroll_command
     ; "eval", eval_command
     ; "check", check_command
     ; "console", console_command
     ; "network", network_command
+    ; "downloads", downloads_command
     ; "screenshot", screenshot_command
     ; "render", render_command
     ; "status", status_command

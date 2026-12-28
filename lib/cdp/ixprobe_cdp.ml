@@ -179,14 +179,31 @@ module Events = struct
     ; error_text : string
     }
 
+  type download_entry =
+    { seq : int
+    ; mutable updated_seq : int
+    ; guid : string
+    ; url : string
+    ; suggested_filename : string
+    ; mutable state : string
+    ; mutable total_bytes : int
+    ; mutable received_bytes : int
+    ; mutable path : string option
+    }
+
   type t =
     { mutable next_seq : int
     ; console : console_entry Queue.t
     ; network : network_entry Queue.t
+    ; downloads : download_entry Queue.t
+    ; downloads_by_guid : (string, download_entry) Hashtbl.t
     ; inflight : (string, string * string * int * string) Hashtbl.t
     ; mutable current_url : string
     ; mutable last_console_seq : int
     ; mutable last_network_seq : int
+    ; mutable last_downloads_seq : int
+    ; mutable downloads_dir : string option
+    ; mutable download_waiters : unit Ivar.t list
     }
 
   let max_entries = 500
@@ -195,10 +212,15 @@ module Events = struct
     { next_seq = 0
     ; console = Queue.create ()
     ; network = Queue.create ()
+    ; downloads = Queue.create ()
+    ; downloads_by_guid = String.Table.create ()
     ; inflight = String.Table.create ()
     ; current_url = "about:blank"
     ; last_console_seq = 0
     ; last_network_seq = 0
+    ; last_downloads_seq = 0
+    ; downloads_dir = None
+    ; download_waiters = []
     }
   ;;
 
@@ -207,6 +229,32 @@ module Events = struct
     while Queue.length q > max_entries do
       ignore (Queue.dequeue q)
     done
+  ;;
+
+  let notify_download_waiters t =
+    let waiters = t.download_waiters in
+    t.download_waiters <- [];
+    List.iter waiters ~f:(fun iv -> Ivar.fill_if_empty iv ())
+  ;;
+
+  let wait_download_change t ~timeout =
+    let iv = Ivar.create () in
+    t.download_waiters <- iv :: t.download_waiters;
+    match%map Clock.with_timeout timeout (Ivar.read iv) with
+    | `Result () -> `Changed
+    | `Timeout -> `Timeout
+  ;;
+
+  let set_downloads_dir t dir = t.downloads_dir <- Some dir
+  let downloads_dir t = t.downloads_dir
+  let last_downloads_seq t = t.last_downloads_seq
+
+  let in_progress_downloads_count t =
+    Queue.count t.downloads ~f:(fun d -> String.equal d.state "inProgress")
+  ;;
+
+  let has_downloads_since t ~min_seq =
+    Queue.exists t.downloads ~f:(fun d -> d.updated_seq > min_seq)
   ;;
 
   let next_seq t =
@@ -230,7 +278,90 @@ module Events = struct
   let int_field fields k =
     match assoc_find fields k with
     | Some (`Int i) -> i
+    | Some (`Float f) -> Int.of_float f
     | _ -> 0
+  ;;
+
+  let file_exists path =
+    match Core_unix.access path [ `Exists ] with
+    | Ok () -> true
+    | Error _ -> false
+  ;;
+
+  let file_size path =
+    match Or_error.try_with (fun () -> (Core_unix.stat path).st_size |> Int64.to_int_exn) with
+    | Ok sz -> Some sz
+    | Error _ -> None
+  ;;
+
+  let unique_download_path ~dir ~suggested ~guid =
+    let base = Ixprobe_core.Filename_util.sanitize ~fallback:guid suggested in
+    let rec pick n =
+      let name = Ixprobe_core.Filename_util.with_suffix base ~n in
+      let candidate = Filename.concat dir name in
+      if not (file_exists candidate) || n >= 1000
+      then candidate
+      else pick (n + 1)
+    in
+    pick 1
+  ;;
+
+  let finalize_download_file t (entry : download_entry) ~cdp_file_path =
+    match t.downloads_dir with
+    | None ->
+      if not (String.is_empty cdp_file_path)
+      then entry.path <- Some cdp_file_path
+    | Some dir ->
+      let src_opt =
+        if (not (String.is_empty cdp_file_path)) && file_exists cdp_file_path
+        then Some cdp_file_path
+        else (
+          let by_guid = Filename.concat dir entry.guid in
+          if file_exists by_guid
+          then Some by_guid
+          else (
+            let by_name =
+              Filename.concat
+                dir
+                (Ixprobe_core.Filename_util.sanitize
+                   ~fallback:entry.guid
+                   entry.suggested_filename)
+            in
+            if file_exists by_name then Some by_name else None))
+      in
+      (match src_opt with
+       | Some src ->
+         let dst =
+           match entry.path with
+           | Some existing when file_exists existing -> existing
+           | _ ->
+             let target =
+               unique_download_path
+                 ~dir
+                 ~suggested:entry.suggested_filename
+                 ~guid:entry.guid
+             in
+             if String.equal src target
+             then target
+             else (
+               match Or_error.try_with (fun () -> Core_unix.rename ~src ~dst:target) with
+               | Ok () -> target
+               | Error _ -> src)
+         in
+         entry.path <- Some dst;
+         Option.iter (file_size dst) ~f:(fun sz -> entry.received_bytes <- sz)
+       | None ->
+         if Option.is_none entry.path
+         then
+           if not (String.is_empty cdp_file_path)
+           then entry.path <- Some cdp_file_path
+           else (
+             let safe =
+               Ixprobe_core.Filename_util.sanitize
+                 ~fallback:entry.guid
+                 entry.suggested_filename
+             in
+             entry.path <- Some (Filename.concat dir safe)))
   ;;
 
   let format_remote_object = function
@@ -358,6 +489,72 @@ module Events = struct
                 ; error_text = Ixprobe_core.Utf8.truncate_bytes err ~max_bytes:200
                 })
           | None -> ())
+       | "Browser.downloadWillBegin" | "Page.downloadWillBegin" ->
+         let guid = string_field fields "guid" in
+         if not (String.is_empty guid)
+         then (
+           let url = Ixprobe_core.Utf8.truncate_bytes (string_field fields "url") ~max_bytes:400 in
+           let suggested_filename =
+             match string_field fields "suggestedFilename" with
+             | "" -> guid
+             | name -> name
+           in
+           let seq = next_seq t in
+           let entry =
+             { seq
+             ; updated_seq = seq
+             ; guid
+             ; url
+             ; suggested_filename
+             ; state = "inProgress"
+             ; total_bytes = 0
+             ; received_bytes = 0
+             ; path = None
+             }
+           in
+           push_bounded t.downloads entry;
+           Hashtbl.set t.downloads_by_guid ~key:guid ~data:entry;
+           notify_download_waiters t)
+       | "Browser.downloadProgress" | "Page.downloadProgress" ->
+         let guid = string_field fields "guid" in
+         if not (String.is_empty guid)
+         then (
+           let total_bytes = int_field fields "totalBytes" in
+           let received_bytes = int_field fields "receivedBytes" in
+           let state =
+             match string_field fields "state" with
+             | "" -> "inProgress"
+             | s -> s
+           in
+           let cdp_file_path = string_field fields "filePath" in
+           let entry =
+             match Hashtbl.find t.downloads_by_guid guid with
+             | Some e -> e
+             | None ->
+               let seq = next_seq t in
+               let e =
+                 { seq
+                 ; updated_seq = seq
+                 ; guid
+                 ; url = ""
+                 ; suggested_filename = guid
+                 ; state = "inProgress"
+                 ; total_bytes
+                 ; received_bytes
+                 ; path = None
+                 }
+               in
+               push_bounded t.downloads e;
+               Hashtbl.set t.downloads_by_guid ~key:guid ~data:e;
+               e
+           in
+           entry.total_bytes <- Int.max entry.total_bytes total_bytes;
+           entry.received_bytes <- Int.max entry.received_bytes received_bytes;
+           entry.state <- state;
+           entry.updated_seq <- next_seq t;
+           if String.equal state "completed"
+           then finalize_download_file t entry ~cdp_file_path;
+           notify_download_waiters t)
        | "Page.frameNavigated" ->
          (match assoc_find fields "frame" with
           | Some (`Assoc ff) ->
@@ -399,16 +596,38 @@ module Events = struct
     let console_errs = List.rev !console_errs in
     let page_errs = List.rev !page_errs in
     let failed_reqs = List.rev !failed_reqs in
+    let new_dls = ref [] in
+    Queue.iter t.downloads ~f:(fun d ->
+      if d.updated_seq > since_seq
+      then
+        new_dls :=
+          `Assoc
+            (List.filter_opt
+               [ Some ("guid", `String d.guid)
+               ; Some ("filename", `String d.suggested_filename)
+               ; Some ("state", `String d.state)
+               ; Some ("bytes", `Int d.received_bytes)
+               ; Option.map d.path ~f:(fun p -> "path", `String p)
+               ])
+          :: !new_dls);
+    let new_dls = List.rev !new_dls in
     `Assoc
-      [ "new_console_errors", `Int (List.length console_errs)
-      ; "new_page_errors", `Int (List.length page_errs)
-      ; "new_failed_requests", `Int (List.length failed_reqs)
-      ; ( "console_error_previews"
-        , `List (List.take console_errs 5 |> List.map ~f:(fun s -> `String s)) )
-      ; ( "page_error_previews"
-        , `List (List.take page_errs 5 |> List.map ~f:(fun s -> `String s)) )
-      ; "failed_request_previews", `List (List.take failed_reqs 5)
-      ]
+      ([ "new_console_errors", `Int (List.length console_errs)
+       ; "new_page_errors", `Int (List.length page_errs)
+       ; "new_failed_requests", `Int (List.length failed_reqs)
+       ; ( "console_error_previews"
+         , `List (List.take console_errs 5 |> List.map ~f:(fun s -> `String s)) )
+       ; ( "page_error_previews"
+         , `List (List.take page_errs 5 |> List.map ~f:(fun s -> `String s)) )
+       ; "failed_request_previews", `List (List.take failed_reqs 5)
+       ]
+       @
+       if List.is_empty new_dls
+       then []
+       else
+         [ "new_downloads", `Int (List.length new_dls)
+         ; "download_previews", `List (List.take new_dls 5)
+         ])
   ;;
 
   let console_list t ~level ~since_last ~limit =
@@ -460,6 +679,39 @@ module Events = struct
           ; "failed", `Bool n.failed
           ; "error", `String n.error_text
           ]) )
+  ;;
+
+  let download_entry_to_yojson (d : download_entry) =
+    `Assoc
+      (List.filter_opt
+         [ Some ("seq", `Int d.seq)
+         ; Some ("guid", `String d.guid)
+         ; Some ("url", `String d.url)
+         ; Some ("filename", `String d.suggested_filename)
+         ; Some ("state", `String d.state)
+         ; Some ("total_bytes", `Int d.total_bytes)
+         ; Some ("received_bytes", `Int d.received_bytes)
+         ; Option.map d.path ~f:(fun p -> "path", `String p)
+         ])
+  ;;
+
+  let downloads_list t ~since_last ~limit =
+    let min_seq = if since_last then t.last_downloads_seq else 0 in
+    let items =
+      Queue.to_list t.downloads
+      |> List.filter ~f:(fun d -> d.updated_seq > min_seq)
+    in
+    t.last_downloads_seq <- t.next_seq;
+    let total = List.length items in
+    let kept =
+      if total <= limit then items else List.drop items (total - limit)
+    in
+    let latest_completed =
+      List.rev items
+      |> List.find ~f:(fun d ->
+        String.equal d.state "completed" && Option.is_some d.path)
+    in
+    total, List.map kept ~f:download_entry_to_yojson, latest_completed
   ;;
 
   let all_errors t =
