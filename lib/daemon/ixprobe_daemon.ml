@@ -706,7 +706,7 @@ let action_envelope st ~action ~prev_url ~since_seq ?(extra = []) () =
   Ixprobe_core.Envelope.success ~result:(`Assoc base) ()
 ;;
 
-let version_string = "0.1.0"
+let version_string = "0.2.0"
 
 let int_field fields k =
   match assoc_find fields k with
