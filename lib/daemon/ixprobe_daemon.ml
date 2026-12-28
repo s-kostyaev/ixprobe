@@ -2111,7 +2111,31 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
            eval_value
              ~await_promise:false
              st
-             (sprintf "(() => { window.scrollBy(%d, %d); return {x: Math.round(window.scrollX), y: Math.round(window.scrollY)}; })()" x y)
+             (sprintf
+                {|(() => {
+                  window.scrollBy(%d, %d);
+                  const doc = document.scrollingElement || document.documentElement;
+                  const sx = Math.round(window.scrollX);
+                  const sy = Math.round(window.scrollY);
+                  const vw = Math.round(window.innerWidth);
+                  const vh = Math.round(window.innerHeight);
+                  const sw = Math.round(doc ? doc.scrollWidth : vw);
+                  const sh = Math.round(doc ? doc.scrollHeight : vh);
+                  return {
+                    x: sx,
+                    y: sy,
+                    viewport_width: vw,
+                    viewport_height: vh,
+                    scroll_width: sw,
+                    scroll_height: sh,
+                    at_top: sy <= 0,
+                    at_bottom: sy + vh >= sh - 1,
+                    at_left: sx <= 0,
+                    at_right: sx + vw >= sw - 1
+                  };
+                })()|}
+                x
+                y)
          | Some tgt ->
            (match%bind resolve_target_object_id st tgt with
             | Error _ as e -> Deferred.return e
@@ -2120,7 +2144,27 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
                 ~object_id
                 st
                 (sprintf
-                   "function() { this.scrollBy(%d, %d); return {x: Math.round(this.scrollLeft), y: Math.round(this.scrollTop)}; }"
+                   {|function() {
+                     this.scrollBy(%d, %d);
+                     const sx = Math.round(this.scrollLeft);
+                     const sy = Math.round(this.scrollTop);
+                     const vw = Math.round(this.clientWidth);
+                     const vh = Math.round(this.clientHeight);
+                     const sw = Math.round(this.scrollWidth);
+                     const sh = Math.round(this.scrollHeight);
+                     return {
+                       x: sx,
+                       y: sy,
+                       viewport_width: vw,
+                       viewport_height: vh,
+                       scroll_width: sw,
+                       scroll_height: sh,
+                       at_top: sy <= 0,
+                       at_bottom: sy + vh >= sh - 1,
+                       at_left: sx <= 0,
+                       at_right: sx + vw >= sw - 1
+                     };
+                   }|}
                    x
                    y))
        in

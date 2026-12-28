@@ -453,6 +453,20 @@ let run ~port_file =
                       then `String !current_title
                       else if String.equal expr "document.readyState"
                       then `String "complete"
+                      else if String.is_substring expr ~substring:"window.scrollBy("
+                      then
+                        `Assoc
+                          [ "x", `Int 0
+                          ; "y", `Int 600
+                          ; "viewport_width", `Int 1280
+                          ; "viewport_height", `Int 800
+                          ; "scroll_width", `Int 1280
+                          ; "scroll_height", `Int 2400
+                          ; "at_top", `Bool false
+                          ; "at_bottom", `Bool false
+                          ; "at_left", `Bool true
+                          ; "at_right", `Bool true
+                          ]
                       else if String.is_substring expr ~substring:"outerHTML"
                       then
                         `String

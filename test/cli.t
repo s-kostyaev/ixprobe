@@ -62,6 +62,11 @@ and network error deltas:
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click e2 --session demo | jq -c '{ok, action: .result.action, target: .result.target, errs: .result.delta.new_console_errors, failed_reqs: .result.delta.new_failed_requests}'
   {"ok":true,"action":"click","target":"e2","errs":1,"failed_reqs":1}
 
+Scroll reports scroll position, viewport/document dimensions, and boundary flags:
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe scroll --y 600 --session demo | jq -c '{ok, action: .result.action, y: .result.position.y, sh: .result.position.scroll_height, at_top: .result.position.at_top, at_bottom: .result.position.at_bottom}'
+  {"ok":true,"action":"scroll","y":600,"sh":2400,"at_top":false,"at_bottom":false}
+
 Unknown refs return a contract error pointing back to snapshot:
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe click e99 --session demo | jq -c '{ok, domain: .error.domain, code: .error.code, next}'
