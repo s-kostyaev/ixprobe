@@ -1,0 +1,19 @@
+id: ocaml-core-purity
+language: ocaml
+severity: error
+files:
+  - 'lib/core/**/*.ml'
+  - '**/lib/core/**/*.ml'
+message: Forbidden impure module reference in lib/core/ (must stay free of Async, sockets, clocks, processes, and filesystem I/O).
+note: >-
+  ixprobe/AGENTS.md: Keep `lib/core/` (`ixprobe_core`) free of Async, sockets,
+  clocks, processes, and filesystem calls. Inject timestamps/IDs as parameters
+  and move I/O to `lib/cdp/` or `lib/daemon/`.
+rule:
+  all:
+    - kind: module_name
+    - regex: '^(Async|Async_unix|Core_unix|Unix|Sys|In_channel|Out_channel)$'
+    - inside:
+        any:
+          - kind: module_path
+          - kind: extended_module_path
