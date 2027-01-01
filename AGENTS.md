@@ -20,6 +20,7 @@ dune runtest
 Run `dune build @install` and `dune runtest` before handing off changes. When a
 system Chrome/Chromium binary is installed, also run `make live-test` after
 touching CDP transport, probes, or browser lifecycle code.
+Run `make lint-ast` to verify AST lint rules and rule tests.
 
 ## Git workflow
 
