@@ -1,7 +1,7 @@
 open! Core
 open! Async
 
-let version = "0.3.2"
+let version = "0.3.3"
 
 let print_envelope_and_exit json =
   print_endline (Ixprobe_core.Envelope.render json);

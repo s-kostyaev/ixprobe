@@ -242,6 +242,7 @@ class H(http.server.BaseHTTPRequestHandler):
         elif self.path == "/render-probe":
             ua = self.headers.get("User-Agent", "")
             ch_ua = self.headers.get("Sec-CH-UA", "")
+            accept_lang = self.headers.get("Accept-Language", "")
             b = f"""<!doctype html>
 <html>
 <head><title>Render Probe</title></head>
@@ -256,6 +257,9 @@ class H(http.server.BaseHTTPRequestHandler):
       ua: navigator.userAgent,
       req_ua: {ua!r},
       req_ch_ua: {ch_ua!r},
+      req_accept_lang: {accept_lang!r},
+      lang: navigator.language,
+      langs: Array.from(navigator.languages || []),
       brands: brands,
       tz: Intl.DateTimeFormat().resolvedOptions().timeZone
     }};
@@ -507,6 +511,8 @@ assert "chrome/" in data["req_ua"].lower() and "headless" not in data["req_ua"].
 assert "chromium" in data["req_ch_ua"].lower() and "headless" not in data["req_ch_ua"].lower(), f"bad Sec-CH-UA: {data}"
 assert "chromium" in data["brands"].lower() and "headless" not in data["brands"].lower(), f"bad userAgentData.brands: {data}"
 assert data["tz"] == "UTC", f"expected UTC on ephemeral headless render, got {data}"
+assert data["lang"] == "en-US", f"expected navigator.language=en-US on ephemeral headless render, got {data}"
+assert data["req_accept_lang"].lower().startswith("en-us"), f"expected Accept-Language en-US, got {data}"
 PY
 "$BIN" open "$BASE/auth" --session live-render-sess >/dev/null
 "$BIN" render "$BASE/render-probe" --session live-render-sess --rendered-dom "$TMP/r-sess-probe.html" --metadata "$TMP/m-sess-probe.json" >/dev/null
