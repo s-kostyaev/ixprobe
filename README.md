@@ -64,8 +64,8 @@ binary has zero runtime library dependencies (only system Chrome, Chromium, or
 Brave is needed to drive pages):
 
 ```console
-tar -xzf ixprobe-v0.3.1-darwin-arm64.tar.gz
-install -m 755 ixprobe-v0.3.1-darwin-arm64/bin/ixprobe /usr/local/bin/ixprobe
+tar -xzf ixprobe-v0.3.2-darwin-arm64.tar.gz
+install -m 755 ixprobe-v0.3.2-darwin-arm64/bin/ixprobe /usr/local/bin/ixprobe
 ```
 
 The bundled agent skill is included under `share/ixprobe/skills/ixprobe` (or
