@@ -38,7 +38,7 @@ Unwritable state directory returns a typed environment error (no stack trace):
 
 Start the offline mock CDP server:
 
-  $ ./mock_cdp.exe mock.port &
+  $ MOCK_CDP_LOG="$PWD/cdp.log" ./mock_cdp.exe mock.port &
   $ MOCK_PID=$!
   $ trap 'IXPROBE_STATE_DIR="$PWD/state" ixprobe close --session demo >/dev/null 2>&1 || true; kill "$MOCK_PID" 2>/dev/null || true' EXIT
   $ i=0; while [ ! -s mock.port ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
@@ -261,14 +261,38 @@ Render works ephemerally, with --session, and enforces --public-only SSRF guard:
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://127.0.0.1:8080 --rendered-dom "$PWD/r1.html" --metadata "$PWD/m1.json" --public-only | jq -c '{ok, domain: .error.domain, code: .error.code}'
   {"ok":false,"domain":"contract","code":"INVALID_URL"}
 
+  $ : > "$PWD/cdp.log"
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://localhost:5173/article --rendered-dom "$PWD/r-ephem.html" --raw-response "$PWD/raw-ephem.html" --metadata "$PWD/m-ephem.json" --block-media | jq -c '{ok, status: .result.status, cls: .result.classification, session: .result.session, raw_ok: (.result.raw_response != null)}'
   {"ok":true,"status":200,"cls":"content","session":null,"raw_ok":true}
 
-  $ jq -c '{status, classification, chromium_version, headed, session}' "$PWD/m-ephem.json"
-  {"status":200,"classification":"content","chromium_version":"Chrome/136.0.0.0","headed":false,"session":null}
+  $ jq -c '{status, classification, chromium_version, headed, session, locale, timezone}' "$PWD/m-ephem.json"
+  {"status":200,"classification":"content","chromium_version":"Chrome/136.0.0.0","headed":false,"session":null,"locale":"en-US","timezone":"UTC"}
 
+  $ jq -s -c '{activated: any(.method == "Target.activateTarget"), ua_meta_ok: any(.method == "Emulation.setUserAgentOverride" and (.params.userAgentMetadata.brands | length) == 3 and (.params.userAgentMetadata.fullVersionList | length) == 3 and .params.userAgentMetadata.mobile == false and .params.userAgentMetadata.wow64 == false and ((.params | tostring | ascii_downcase | contains("headless")) | not)), locale_set: any(.method == "Emulation.setLocaleOverride" and .params.locale == "en-US"), tz_set: any(.method == "Emulation.setTimezoneOverride" and .params.timezoneId == "UTC")}' "$PWD/cdp.log"
+  {"activated":true,"ua_meta_ok":true,"locale_set":true,"tz_set":true}
+
+  $ : > "$PWD/cdp.log"
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://localhost:5173/article --session beta --rendered-dom "$PWD/r-sess.html" --metadata "$PWD/m-sess.json" | jq -c '{ok, status: .result.status, cls: .result.classification, session: .result.session}'
   {"ok":true,"status":200,"cls":"content","session":"beta"}
+
+  $ jq -c '{headed, session, locale, timezone}' "$PWD/m-sess.json"
+  {"headed":true,"session":"beta","locale":"inherited","timezone":"inherited"}
+
+  $ jq -s -c '{activated_temp: any(.method == "Target.activateTarget" and .params.targetId != "target-1"), restored_active: any(.method == "Target.activateTarget" and .params.targetId == "target-1"), locale_set: any(.method == "Emulation.setLocaleOverride"), tz_set: any(.method == "Emulation.setTimezoneOverride")}' "$PWD/cdp.log"
+  {"activated_temp":true,"restored_active":true,"locale_set":false,"tz_set":false}
+
+  $ : > "$PWD/cdp.log"
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://localhost:5173/article --headed --rendered-dom "$PWD/r-headed.html" --metadata "$PWD/m-headed.json" | jq -c '{ok, status: .result.status, cls: .result.classification, headed: .result.headed, session: .result.session}'
+  {"ok":true,"status":200,"cls":"content","headed":true,"session":null}
+
+  $ jq -c '{headed, session, locale, timezone}' "$PWD/m-headed.json"
+  {"headed":true,"session":null,"locale":"inherited","timezone":"inherited"}
+
+  $ jq -s -c '{activated: any(.method == "Target.activateTarget"), ua_set: any(.method == "Emulation.setUserAgentOverride"), locale_set: any(.method == "Emulation.setLocaleOverride"), tz_set: any(.method == "Emulation.setTimezoneOverride")}' "$PWD/cdp.log"
+  {"activated":true,"ua_set":false,"locale_set":false,"tz_set":false}
+
+  $ IXPROBE_STATE_DIR="$PWD/state" ixprobe render http://localhost:5173/private-redirect --rendered-dom "$PWD/r-login.html" --metadata "$PWD/m-login.json" | jq -c '{ok, cls: .result.classification, final_url: .result.final_url, has_handoff: (.next | contains("ixprobe handoff"))}'
+  {"ok":true,"cls":"login-wall","final_url":"http://localhost:5173/login/?reason=lor2&dest=%2Fprivate-redirect","has_handoff":true}
 
   $ IXPROBE_STATE_DIR="$PWD/state" ixprobe serve --stop | jq -c '{ok, host: .result.host, stopped: .result.stopped}'
   {"ok":true,"host":true,"stopped":true}

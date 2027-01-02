@@ -42,6 +42,18 @@ let send_cdp_event writer ?session_id ~method_ params =
   send_ws writer (Yojson.Safe.to_string (`Assoc fields))
 ;;
 
+let log_rpc method_ params =
+  match Sys.getenv "MOCK_CDP_LOG" with
+  | Some path when not (String.is_empty (String.strip path)) ->
+    let line =
+      Yojson.Safe.to_string (`Assoc [ "method", `String method_; "params", `Assoc params ])
+      ^ "\n"
+    in
+    Out_channel.with_file ~append:true (String.strip path) ~f:(fun oc ->
+      Out_channel.output_string oc line)
+  | _ -> ()
+;;
+
 let run ~port_file =
   let current_url = ref "about:blank" in
   let current_title = ref "Blank" in
@@ -127,6 +139,7 @@ let run ~port_file =
                    | Some (`Assoc pf) -> pf
                    | _ -> []
                  in
+                 log_rpc method_ params;
                  (match method_ with
                   | "Target.getTargets" ->
                     let primary =
@@ -267,19 +280,51 @@ let run ~port_file =
                      | None -> ());
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [])
                   | "Page.navigate" ->
-                    let u = string_field params "url" in
-                    current_url := u;
-                    current_title := "Mock Page";
-                    send_cdp_event
-                      writer
-                      ?session_id:sid
-                      ~method_:"Network.requestWillBeSent"
-                      (`Assoc
-                        [ "requestId", `String "doc-req-1"
-                        ; "frameId", `String "f1"
-                        ; "type", `String "Document"
-                        ; "request", `Assoc [ "url", `String u; "method", `String "GET" ]
-                        ]);
+                    let requested = string_field params "url" in
+                    let is_login_redirect =
+                      String.is_substring requested ~substring:"/private-redirect"
+                    in
+                    let final_u =
+                      if is_login_redirect
+                      then "http://localhost:5173/login/?reason=lor2&dest=%2Fprivate-redirect"
+                      else requested
+                    in
+                    current_url := final_u;
+                    current_title := if is_login_redirect then "Log in" else "Mock Page";
+                    if is_login_redirect
+                    then (
+                      send_cdp_event
+                        writer
+                        ?session_id:sid
+                        ~method_:"Network.requestWillBeSent"
+                        (`Assoc
+                          [ "requestId", `String "doc-req-1"
+                          ; "frameId", `String "f1"
+                          ; "type", `String "Document"
+                          ; "request", `Assoc [ "url", `String requested; "method", `String "GET" ]
+                          ]);
+                      send_cdp_event
+                        writer
+                        ?session_id:sid
+                        ~method_:"Network.requestWillBeSent"
+                        (`Assoc
+                          [ "requestId", `String "doc-req-1"
+                          ; "frameId", `String "f1"
+                          ; "type", `String "Document"
+                          ; "redirectResponse", `Assoc [ "url", `String requested; "status", `Int 302 ]
+                          ; "request", `Assoc [ "url", `String final_u; "method", `String "GET" ]
+                          ]))
+                    else
+                      send_cdp_event
+                        writer
+                        ?session_id:sid
+                        ~method_:"Network.requestWillBeSent"
+                        (`Assoc
+                          [ "requestId", `String "doc-req-1"
+                          ; "frameId", `String "f1"
+                          ; "type", `String "Document"
+                          ; "request", `Assoc [ "url", `String final_u; "method", `String "GET" ]
+                          ]);
                     send_cdp_event
                       writer
                       ?session_id:sid
@@ -290,7 +335,7 @@ let run ~port_file =
                         ; "type", `String "Document"
                         ; ( "response"
                           , `Assoc
-                              [ "url", `String u
+                              [ "url", `String final_u
                               ; "status", `Int 200
                               ; "mimeType", `String "text/html"
                               ] )
@@ -304,7 +349,7 @@ let run ~port_file =
                       writer
                       ?session_id:sid
                       ~method_:"Page.frameNavigated"
-                      (`Assoc [ "frame", `Assoc [ "url", `String u ] ]);
+                      (`Assoc [ "frame", `Assoc [ "url", `String final_u ] ]);
                     send_cdp_result writer ~id ?session_id:sid (`Assoc [ "frameId", `String "f1" ])
                   | "Network.getResponseBody" ->
                     let req_id = string_field params "requestId" in
@@ -645,6 +690,8 @@ let run ~port_file =
                       then
                         `String
                           "<!doctype html><html><head><title>Mock Page</title></head><body><main><h1>Rendered Article</h1><p>This rendered article contains plenty of real prose content so that the page classifier classifies it cleanly as content rather than empty or blocked.</p></main></body></html>"
+                      else if String.is_substring expr ~substring:"input[type=\"password\"]"
+                      then `Bool (String.is_substring !current_url ~substring:"/login")
                       else if String.is_substring expr ~substring:"innerText"
                       then
                         `String

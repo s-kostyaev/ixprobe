@@ -1009,19 +1009,23 @@ let bool_field fields k =
   | _ -> None
 ;;
 
-let parse_chrome_major version =
-  let rest =
-    match String.substr_index version ~pattern:"/" with
-    | Some idx -> String.drop_prefix version (idx + 1)
-    | None -> version
-  in
-  match String.lsplit2 rest ~on:'.' with
-  | Some (maj, _) when not (String.is_empty maj) && String.for_all maj ~f:Char.is_digit -> maj
-  | _ -> "136"
+let detect_host_platform () =
+  match Or_error.try_with Core_unix.uname with
+  | Ok uts ->
+    Ixprobe_core.User_agent.platform_of_uname
+      ~os_type:Sys.os_type
+      ~sysname:(Core_unix.Utsname.sysname uts)
+      ~machine:(Core_unix.Utsname.machine uts)
+  | Error _ ->
+    Ixprobe_core.User_agent.platform_of_uname
+      ~os_type:Sys.os_type
+      ~sysname:""
+      ~machine:""
 ;;
 
 let render_on_cdp
       ?(restore_downloads_dir = None)
+      ?(restore_active_target_id = None)
       cdp
       ~ephemeral_context
       ~headed
@@ -1098,6 +1102,19 @@ let render_on_cdp
             ()
           | None -> return ()
         in
+        let%bind () =
+          match restore_active_target_id with
+          | Some prev_tid when not ephemeral_context ->
+            let%map _ =
+              Ixprobe_cdp.Client.call
+                ~timeout:(Time_float.Span.of_sec 3.)
+                cdp
+                ~method_:"Target.activateTarget"
+                ~params:(`Assoc [ "targetId", `String prev_tid ])
+            in
+            ()
+          | _ -> return ()
+        in
         match restore_downloads_dir with
         | Some dir when not ephemeral_context ->
           let%map _ =
@@ -1166,6 +1183,13 @@ let render_on_cdp
                    let call_tab ?timeout ~method_ ~params () =
                      call_raw ~session_id:sid ?timeout ~method_ ~params ()
                    in
+                   let%bind _ =
+                     call_raw
+                       ~timeout:(Time_float.Span.of_sec 3.)
+                       ~method_:"Target.activateTarget"
+                       ~params:(`Assoc [ "targetId", `String tid ])
+                       ()
+                   in
                    let%bind chromium_version =
                      match%map
                        call_raw ~method_:"Browser.getVersion" ~params:(`Assoc []) ()
@@ -1207,33 +1231,39 @@ let render_on_cdp
                                ])
                            ()
                        in
-                       let major = parse_chrome_major chromium_version in
-                       let ua =
-                         sprintf
-                           "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-                            AppleWebKit/537.36 (KHTML, like Gecko) \
-                            Chrome/%s.0.0.0 Safari/537.36"
-                           major
+                       let ua_override =
+                         Ixprobe_core.User_agent.build_override
+                           ~platform:(detect_host_platform ())
+                           ~chromium_version
                        in
                        let%map _ =
                          call_tab
                            ~method_:"Emulation.setUserAgentOverride"
-                           ~params:(`Assoc [ "userAgent", `String ua ])
+                           ~params:ua_override.cdp_params
                            ()
                        in
                        ())
                    in
-                   let%bind _ =
-                     call_tab
-                       ~method_:"Emulation.setLocaleOverride"
-                       ~params:(`Assoc [ "locale", `String "en-US" ])
-                       ()
+                   let deterministic_locale_tz =
+                     (not headed) && Option.is_none session_name
                    in
-                   let%bind _ =
-                     call_tab
-                       ~method_:"Emulation.setTimezoneOverride"
-                       ~params:(`Assoc [ "timezoneId", `String "UTC" ])
-                       ()
+                   let%bind () =
+                     if not deterministic_locale_tz
+                     then return ()
+                     else (
+                       let%bind _ =
+                         call_tab
+                           ~method_:"Emulation.setLocaleOverride"
+                           ~params:(`Assoc [ "locale", `String "en-US" ])
+                           ()
+                       in
+                       let%map _ =
+                         call_tab
+                           ~method_:"Emulation.setTimezoneOverride"
+                           ~params:(`Assoc [ "timezoneId", `String "UTC" ])
+                           ()
+                       in
+                       ())
                    in
                    let request_count = ref 0 in
                    let inflight = String.Hash_set.create () in
@@ -1443,6 +1473,14 @@ let render_on_cdp
                           | Some (`String s) -> s
                           | _ -> ""
                         in
+                        let%bind has_password_input =
+                          match%map
+                            eval_tab
+                              "Boolean(document.querySelector('input[type=\"password\"]'))"
+                          with
+                          | Some (`Bool b) -> b
+                          | _ -> false
+                        in
                         if String.length dom_html > max_artifact_bytes
                         then
                           err
@@ -1496,6 +1534,9 @@ let render_on_cdp
                           let classification =
                             Ixprobe_core.Page_classifier.classify
                               ~status:!main_status
+                              ~requested_url:url
+                              ~final_url:live_url
+                              ~has_password_input
                               visible_text
                           in
                           let redirects = List.rev !redirect_chain_rev in
@@ -1518,6 +1559,8 @@ let render_on_cdp
                                 , Option.value_map session_name ~default:`Null ~f:(fun s ->
                                     `String s) )
                               ; "public_only", `Bool public_only
+                              ; "locale", `String (if deterministic_locale_tz then "en-US" else "inherited")
+                              ; "timezone", `String (if deterministic_locale_tz then "UTC" else "inherited")
                               ]
                           in
                           Core_unix.mkdir_p ~perm:0o700 (Filename.dirname metadata_path);
@@ -4045,6 +4088,7 @@ let handle_request st (req : Ixprobe_protocol.Request.t) =
             ~headed:st.headed
             ~session_name:(Some slug_s)
             ~restore_downloads_dir:(Ixprobe_cdp.Events.downloads_dir st.events)
+            ~restore_active_target_id:(Ixprobe_cdp.Events.active_target_id st.events)
             ~url
             ~rendered_dom_path
             ~raw_response_path

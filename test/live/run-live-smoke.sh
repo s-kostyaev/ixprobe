@@ -17,6 +17,7 @@ cleanup() {
   "$BIN" close --session live-ephem >/dev/null 2>&1 || true
   "$BIN" close --session live-files >/dev/null 2>&1 || true
   "$BIN" close --session live-ax >/dev/null 2>&1 || true
+  "$BIN" close --session live-render-sess >/dev/null 2>&1 || true
   "$BIN" serve --stop >/dev/null 2>&1 || true
   [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null || true
   rm -rf "$TMP"
@@ -238,6 +239,59 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             self.wfile.write(b)
+        elif self.path == "/render-probe":
+            ua = self.headers.get("User-Agent", "")
+            ch_ua = self.headers.get("Sec-CH-UA", "")
+            b = f"""<!doctype html>
+<html>
+<head><title>Render Probe</title></head>
+<body>
+  <pre id="probe"></pre>
+  <script>
+    const brands = (navigator.userAgentData && navigator.userAgentData.brands)
+      ? navigator.userAgentData.brands.map(x => x.brand).join(",")
+      : "";
+    const out = {{
+      visibility: document.visibilityState,
+      ua: navigator.userAgent,
+      req_ua: {ua!r},
+      req_ch_ua: {ch_ua!r},
+      brands: brands,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone
+    }};
+    document.getElementById("probe").textContent = JSON.stringify(out);
+  </script>
+  <p>{" ".join(["content"] * 60)}</p>
+</body>
+</html>""".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        elif self.path == "/gated":
+            self.send_response(302)
+            self.send_header("Location", "/login/?reason=lor2&dest=%2Fgated")
+            self.end_headers()
+        elif self.path.startswith("/login"):
+            b = b"""<!doctype html>
+<html>
+<head><title>Log In</title></head>
+<body>
+  <h1>Account Access</h1>
+  <form>
+    <input name="user" type="text" />
+    <input name="pass" type="password" />
+    <button type="submit">Continue</button>
+  </form>
+  <p>""" + (b"login form boilerplate " * 20) + b"""</p>
+</body>
+</html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
         elif self.path == "/api/fail":
             b = b'{"error":"invalid_input","fields":["email","password"],"pad":"' + (b'x' * 9000) + b'"}'
             self.send_response(422)
@@ -439,7 +493,43 @@ new_tab_id=$(printf '%s\n' "$tab_click" | jq -r '.result.delta.tab_previews[-1].
 "$BIN" tab close --session live-files | jq -e '.ok == true and .result.closed_tab == "'"$new_tab_id"'" and .result.remaining_tabs == 1' >/dev/null
 
 "$BIN" serve >/dev/null
-"$BIN" render "$BASE/files" --rendered-dom "$TMP/r.html" --metadata "$TMP/m.json" >/dev/null
+"$BIN" render "$BASE/render-probe" --rendered-dom "$TMP/r-probe.html" --metadata "$TMP/m-probe.json" >/dev/null
+jq -e '.classification == "content" and .headed == false and .session == null and .locale == "en-US" and .timezone == "UTC"' "$TMP/m-probe.json" >/dev/null
+python3 - "$TMP/r-probe.html" <<'PY'
+import html, json, re, sys
+doc = open(sys.argv[1]).read()
+m = re.search(r'<pre id="probe">(.*?)</pre>', doc, re.S)
+assert m, f"missing probe output in {doc[:400]}"
+data = json.loads(html.unescape(m.group(1)))
+assert data["visibility"] == "visible", f"expected visible, got {data}"
+assert "chrome/" in data["ua"].lower() and "headless" not in data["ua"].lower(), f"bad UA: {data}"
+assert "chrome/" in data["req_ua"].lower() and "headless" not in data["req_ua"].lower(), f"bad req UA: {data}"
+assert "chromium" in data["req_ch_ua"].lower() and "headless" not in data["req_ch_ua"].lower(), f"bad Sec-CH-UA: {data}"
+assert "chromium" in data["brands"].lower() and "headless" not in data["brands"].lower(), f"bad userAgentData.brands: {data}"
+assert data["tz"] == "UTC", f"expected UTC on ephemeral headless render, got {data}"
+PY
+"$BIN" open "$BASE/auth" --session live-render-sess >/dev/null
+"$BIN" render "$BASE/render-probe" --session live-render-sess --rendered-dom "$TMP/r-sess-probe.html" --metadata "$TMP/m-sess-probe.json" >/dev/null
+jq -e '.classification == "content" and .headed == false and .session == "live-render-sess" and .locale == "inherited" and .timezone == "inherited"' "$TMP/m-sess-probe.json" >/dev/null
+python3 - "$TMP/r-sess-probe.html" <<'PY'
+import html, json, re, sys
+doc = open(sys.argv[1]).read()
+m = re.search(r'<pre id="probe">(.*?)</pre>', doc, re.S)
+assert m, f"missing probe output in {doc[:400]}"
+data = json.loads(html.unescape(m.group(1)))
+assert data["visibility"] == "visible", f"expected visible, got {data}"
+assert "chrome/" in data["ua"].lower() and "headless" not in data["ua"].lower(), f"bad UA: {data}"
+assert "chrome/" in data["req_ua"].lower() and "headless" not in data["req_ua"].lower(), f"bad req UA: {data}"
+assert "chromium" in data["req_ch_ua"].lower() and "headless" not in data["req_ch_ua"].lower(), f"bad Sec-CH-UA: {data}"
+assert "chromium" in data["brands"].lower() and "headless" not in data["brands"].lower(), f"bad userAgentData.brands: {data}"
+PY
+restored_vis=$("$BIN" eval 'document.visibilityState' --session live-render-sess | jq -r '.result.value')
+[ "$restored_vis" = "visible" ] || { echo "Expected restored session tab visible, got $restored_vis" >&2; exit 1; }
+"$BIN" close --session live-render-sess >/dev/null
+gated_res=$("$BIN" render "$BASE/gated" --rendered-dom "$TMP/r-gated.html" --metadata "$TMP/m-gated.json")
+printf '%s\n' "$gated_res" | jq -e '.ok == true and .result.classification == "login-wall" and (.next | contains("ixprobe handoff"))' >/dev/null
+direct_login_res=$("$BIN" render "$BASE/login" --rendered-dom "$TMP/r-login.html" --metadata "$TMP/m-login.json")
+printf '%s\n' "$direct_login_res" | jq -e '.ok == true and .result.classification == "content"' >/dev/null
 "$BIN" serve --stop >/dev/null
 "$BIN" serve >/dev/null
 "$BIN" serve --status | jq -e '.ok == true and .result.host == true' >/dev/null

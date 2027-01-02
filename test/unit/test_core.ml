@@ -248,6 +248,55 @@ let%expect_test "Public_host blocks private, loopback, metadata, and alternate I
     2606:4700:4700::1111   -> true |}]
 ;;
 
+let%expect_test "User_agent builds OS-appropriate frozen UA and matching CDP metadata" =
+  let cases =
+    [ "macos-arm64", "Unix", "Darwin", "arm64", "HeadlessChrome/136.0.7103.93"
+    ; "macos-x86_64", "Unix", "Darwin", "x86_64", "Chrome/136.0.7103.93"
+    ; "linux-x86_64", "Unix", "Linux", "x86_64", "HeadlessChrome/135.0.7049.52"
+    ; "linux-arm64", "Unix", "Linux", "aarch64", "Chromium/135.0.7049.52"
+    ; "linux-arm32", "Unix", "Linux", "armv7l", "Chromium/135.0.7049.52"
+    ; "win-x86_64", "Win32", "", "AMD64", "Chrome"
+    ; "cygwin-x86_64", "Cygwin", "CYGWIN_NT-10.0", "x86_64", "Chrome/136.0.0.0"
+    ]
+  in
+  List.iter cases ~f:(fun (label, os_type, sysname, machine, version) ->
+    let platform =
+      Ixprobe_core.User_agent.platform_of_uname ~os_type ~sysname ~machine
+    in
+    let ov =
+      Ixprobe_core.User_agent.build_override ~platform ~chromium_version:version
+    in
+    let serialized = Yojson.Safe.to_string ov.cdp_params in
+    let has_headless =
+      String.is_substring (String.lowercase serialized) ~substring:"headless"
+    in
+    printf "%s | headless=%b | nav=%s\n" label has_headless ov.navigator_platform;
+    printf "  ua=%s\n" ov.user_agent;
+    printf "  meta=%s\n" (Yojson.Safe.to_string ov.metadata));
+  [%expect {|
+    macos-arm64 | headless=false | nav=MacIntel
+      ua=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36
+      meta={"brands":[{"brand":"Chromium","version":"136"},{"brand":"Not(A:Brand","version":"99"},{"brand":"Google Chrome","version":"136"}],"fullVersionList":[{"brand":"Chromium","version":"136.0.7103.93"},{"brand":"Not(A:Brand","version":"99.0.0.0"},{"brand":"Google Chrome","version":"136.0.7103.93"}],"platform":"macOS","platformVersion":"15.0.0","architecture":"arm","bitness":"64","model":"","mobile":false,"wow64":false}
+    macos-x86_64 | headless=false | nav=MacIntel
+      ua=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36
+      meta={"brands":[{"brand":"Chromium","version":"136"},{"brand":"Not(A:Brand","version":"99"},{"brand":"Google Chrome","version":"136"}],"fullVersionList":[{"brand":"Chromium","version":"136.0.7103.93"},{"brand":"Not(A:Brand","version":"99.0.0.0"},{"brand":"Google Chrome","version":"136.0.7103.93"}],"platform":"macOS","platformVersion":"15.0.0","architecture":"x86","bitness":"64","model":"","mobile":false,"wow64":false}
+    linux-x86_64 | headless=false | nav=Linux x86_64
+      ua=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36
+      meta={"brands":[{"brand":"Chromium","version":"135"},{"brand":"Not(A:Brand","version":"99"},{"brand":"Google Chrome","version":"135"}],"fullVersionList":[{"brand":"Chromium","version":"135.0.7049.52"},{"brand":"Not(A:Brand","version":"99.0.0.0"},{"brand":"Google Chrome","version":"135.0.7049.52"}],"platform":"Linux","platformVersion":"6.5.0","architecture":"x86","bitness":"64","model":"","mobile":false,"wow64":false}
+    linux-arm64 | headless=false | nav=Linux aarch64
+      ua=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36
+      meta={"brands":[{"brand":"Chromium","version":"135"},{"brand":"Not(A:Brand","version":"99"},{"brand":"Google Chrome","version":"135"}],"fullVersionList":[{"brand":"Chromium","version":"135.0.7049.52"},{"brand":"Not(A:Brand","version":"99.0.0.0"},{"brand":"Google Chrome","version":"135.0.7049.52"}],"platform":"Linux","platformVersion":"6.5.0","architecture":"arm","bitness":"64","model":"","mobile":false,"wow64":false}
+    linux-arm32 | headless=false | nav=Linux armv7l
+      ua=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36
+      meta={"brands":[{"brand":"Chromium","version":"135"},{"brand":"Not(A:Brand","version":"99"},{"brand":"Google Chrome","version":"135"}],"fullVersionList":[{"brand":"Chromium","version":"135.0.7049.52"},{"brand":"Not(A:Brand","version":"99.0.0.0"},{"brand":"Google Chrome","version":"135.0.7049.52"}],"platform":"Linux","platformVersion":"6.5.0","architecture":"arm","bitness":"32","model":"","mobile":false,"wow64":false}
+    win-x86_64 | headless=false | nav=Win32
+      ua=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36
+      meta={"brands":[{"brand":"Chromium","version":"136"},{"brand":"Not(A:Brand","version":"99"},{"brand":"Google Chrome","version":"136"}],"fullVersionList":[{"brand":"Chromium","version":"136.0.0.0"},{"brand":"Not(A:Brand","version":"99.0.0.0"},{"brand":"Google Chrome","version":"136.0.0.0"}],"platform":"Windows","platformVersion":"15.0.0","architecture":"x86","bitness":"64","model":"","mobile":false,"wow64":false}
+    cygwin-x86_64 | headless=false | nav=Win32
+      ua=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36
+      meta={"brands":[{"brand":"Chromium","version":"136"},{"brand":"Not(A:Brand","version":"99"},{"brand":"Google Chrome","version":"136"}],"fullVersionList":[{"brand":"Chromium","version":"136.0.0.0"},{"brand":"Not(A:Brand","version":"99.0.0.0"},{"brand":"Google Chrome","version":"136.0.0.0"}],"platform":"Windows","platformVersion":"15.0.0","architecture":"x86","bitness":"64","model":"","mobile":false,"wow64":false} |}]
+;;
+
 let%expect_test "Page_classifier classifies status codes and page gates" =
   let long_body = String.make 260 'a' in
   printf "%s\n" (Ixprobe_core.Page_classifier.classify ~status:401 long_body);
@@ -265,6 +314,120 @@ let%expect_test "Page_classifier classifies status codes and page gates" =
     paywall
     empty
     content |}]
+;;
+
+let%expect_test "Page_classifier detects login redirects without false-positiving explicit login URLs" =
+  let long_body = String.make 260 'a' in
+  let show label ~requested_url ~final_url ~has_password_input text =
+    let cls =
+      Ixprobe_core.Page_classifier.classify
+        ~status:200
+        ~requested_url
+        ~final_url
+        ~has_password_input
+        text
+    in
+    printf "%-32s -> %s\n" label cls
+  in
+  show
+    "reddit-redirect-pw"
+    ~requested_url:"https://old.reddit.com/r/ocaml/"
+    ~final_url:"https://old.reddit.com/login/?reason=lor2&dest=https%3A%2F%2Fold.reddit.com%2Fr%2Focaml%2F"
+    ~has_password_input:true
+    (long_body ^ " protected by reCAPTCHA");
+  show
+    "reddit-redirect-no-pw"
+    ~requested_url:"https://old.reddit.com/r/ocaml/"
+    ~final_url:"https://old.reddit.com/LOGIN/?reason=lor2&dest=x"
+    ~has_password_input:false
+    "short login";
+  show
+    "oauth-authorize-redirect"
+    ~requested_url:"https://app.example.com/inbox"
+    ~final_url:"https://auth.example.com/oauth/authorize?client_id=abc"
+    ~has_password_input:false
+    long_body;
+  show
+    "sso-login-redirect"
+    ~requested_url:"https://app.example.com/dashboard"
+    ~final_url:"https://corp.example.com/sso/login"
+    ~has_password_input:true
+    long_body;
+  show
+    "accounts-login-redirect"
+    ~requested_url:"https://app.example.com/feed"
+    ~final_url:"https://app.example.com/accounts/login/?next=/feed"
+    ~has_password_input:true
+    long_body;
+  show
+    "nested-login-with-pw"
+    ~requested_url:"https://app.example.com/settings"
+    ~final_url:"https://id.example.com/u/login/identifier"
+    ~has_password_input:true
+    long_body;
+  show
+    "subreddit-login-to-login-wall"
+    ~requested_url:"https://old.reddit.com/r/login"
+    ~final_url:"https://old.reddit.com/login/?reason=lor2"
+    ~has_password_input:true
+    long_body;
+  show
+    "docs-login-to-oauth"
+    ~requested_url:"https://example.com/docs/login"
+    ~final_url:"https://auth.example.com/oauth/authorize?client_id=1"
+    ~has_password_input:false
+    long_body;
+  show
+    "explicit-nested-login-prefix"
+    ~requested_url:"https://id.example.com/u/login"
+    ~final_url:"https://id.example.com/u/login/identifier"
+    ~has_password_input:true
+    long_body;
+  show
+    "explicit-login-url"
+    ~requested_url:"https://old.reddit.com/login"
+    ~final_url:"https://old.reddit.com/login/?reason=lor2"
+    ~has_password_input:true
+    long_body;
+  show
+    "explicit-signin-url"
+    ~requested_url:"https://app.example.com/sign-in"
+    ~final_url:"https://app.example.com/sign-in?next=%2F"
+    ~has_password_input:true
+    long_body;
+  show
+    "normal-page-with-pw-input"
+    ~requested_url:"https://app.example.com/settings"
+    ~final_url:"https://app.example.com/settings"
+    ~has_password_input:true
+    long_body;
+  show
+    "normal-blog-login-slug"
+    ~requested_url:"https://example.com/old"
+    ~final_url:"https://example.com/blog/login-security"
+    ~has_password_input:false
+    long_body;
+  show
+    "schemeless-query-url"
+    ~requested_url:"/article"
+    ~final_url:"/article?next=https://example.com/login"
+    ~has_password_input:false
+    long_body;
+  [%expect {|
+    reddit-redirect-pw               -> login-wall
+    reddit-redirect-no-pw            -> login-wall
+    oauth-authorize-redirect         -> login-wall
+    sso-login-redirect               -> login-wall
+    accounts-login-redirect          -> login-wall
+    nested-login-with-pw             -> login-wall
+    subreddit-login-to-login-wall    -> login-wall
+    docs-login-to-oauth              -> login-wall
+    explicit-nested-login-prefix     -> content
+    explicit-login-url               -> content
+    explicit-signin-url              -> content
+    normal-page-with-pw-input        -> content
+    normal-blog-login-slug           -> content
+    schemeless-query-url             -> content |}]
 ;;
 
 let%expect_test "Filename_util sanitizes and suffixes download filenames safely" =
