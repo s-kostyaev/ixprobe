@@ -1128,6 +1128,163 @@ module Public_host = struct
   ;;
 end
 
+module User_agent = struct
+  type os =
+    | Macos
+    | Linux
+    | Windows
+  [@@deriving sexp, compare, equal]
+
+  type arch =
+    | Arm64
+    | Arm32
+    | X86_64
+  [@@deriving sexp, compare, equal]
+
+  type host_platform =
+    { os : os
+    ; arch : arch
+    }
+  [@@deriving sexp, compare, equal]
+
+  type override =
+    { user_agent : string
+    ; navigator_platform : string
+    ; metadata : Yojson.Safe.t
+    ; cdp_params : Yojson.Safe.t
+    }
+
+  let platform_of_uname ~os_type ~sysname ~machine =
+    let os_t = String.lowercase (String.strip os_type) in
+    let sys = String.lowercase (String.strip sysname) in
+    let mach = String.lowercase (String.strip machine) in
+    let os =
+      if String.equal os_t "win32"
+         || String.equal os_t "cygwin"
+         || String.is_prefix sys ~prefix:"mingw"
+         || String.is_prefix sys ~prefix:"msys"
+         || String.is_prefix sys ~prefix:"cygwin"
+         || String.is_prefix sys ~prefix:"windows"
+      then Windows
+      else if String.equal sys "darwin"
+      then Macos
+      else Linux
+    in
+    let arch =
+      if String.equal mach "arm64" || String.equal mach "aarch64"
+      then Arm64
+      else if String.is_prefix mach ~prefix:"arm"
+      then Arm32
+      else X86_64
+    in
+    { os; arch }
+  ;;
+
+  let parse_chromium_version raw =
+    let rest =
+      match String.substr_index raw ~pattern:"/" with
+      | Some idx -> String.drop_prefix raw (idx + 1)
+      | None -> raw
+    in
+    let trimmed = String.strip rest in
+    let parts = String.split trimmed ~on:'.' in
+    let all_digits s = (not (String.is_empty s)) && String.for_all s ~f:Char.is_digit in
+    match parts with
+    | maj :: _ when all_digits maj ->
+      let full =
+        if List.length parts = 4 && List.for_all parts ~f:all_digits
+        then trimmed
+        else sprintf "%s.0.0.0" maj
+      in
+      maj, full
+    | _ -> "136", "136.0.0.0"
+  ;;
+
+  let ua_os_token = function
+    | Macos -> "Macintosh; Intel Mac OS X 10_15_7"
+    | Linux -> "X11; Linux x86_64"
+    | Windows -> "Windows NT 10.0; Win64; x64"
+  ;;
+
+  let navigator_platform_of { os; arch } =
+    match os, arch with
+    | Macos, _ -> "MacIntel"
+    | Windows, _ -> "Win32"
+    | Linux, Arm64 -> "Linux aarch64"
+    | Linux, Arm32 -> "Linux armv7l"
+    | Linux, X86_64 -> "Linux x86_64"
+  ;;
+
+  let metadata_platform_of = function
+    | Macos -> "macOS", "15.0.0"
+    | Linux -> "Linux", "6.5.0"
+    | Windows -> "Windows", "15.0.0"
+  ;;
+
+  let metadata_arch_of = function
+    | Arm64 | Arm32 -> "arm"
+    | X86_64 -> "x86"
+  ;;
+
+  let metadata_bitness_of = function
+    | Arm32 -> "32"
+    | Arm64 | X86_64 -> "64"
+  ;;
+
+  let build_override ~platform ~chromium_version =
+    let major, full_version = parse_chromium_version chromium_version in
+    let user_agent =
+      sprintf
+        "Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) \
+         Chrome/%s.0.0.0 Safari/537.36"
+        (ua_os_token platform.os)
+        major
+    in
+    let navigator_platform = navigator_platform_of platform in
+    let ch_platform, ch_platform_version = metadata_platform_of platform.os in
+    let ch_arch = metadata_arch_of platform.arch in
+    let ch_bitness = metadata_bitness_of platform.arch in
+    let brand_entry brand version =
+      `Assoc [ "brand", `String brand; "version", `String version ]
+    in
+    let brands =
+      `List
+        [ brand_entry "Chromium" major
+        ; brand_entry "Not(A:Brand" "99"
+        ; brand_entry "Google Chrome" major
+        ]
+    in
+    let full_version_list =
+      `List
+        [ brand_entry "Chromium" full_version
+        ; brand_entry "Not(A:Brand" "99.0.0.0"
+        ; brand_entry "Google Chrome" full_version
+        ]
+    in
+    let metadata =
+      `Assoc
+        [ "brands", brands
+        ; "fullVersionList", full_version_list
+        ; "platform", `String ch_platform
+        ; "platformVersion", `String ch_platform_version
+        ; "architecture", `String ch_arch
+        ; "bitness", `String ch_bitness
+        ; "model", `String ""
+        ; "mobile", `Bool false
+        ; "wow64", `Bool false
+        ]
+    in
+    let cdp_params =
+      `Assoc
+        [ "userAgent", `String user_agent
+        ; "platform", `String navigator_platform
+        ; "userAgentMetadata", metadata
+        ]
+    in
+    { user_agent; navigator_platform; metadata; cdp_params }
+  ;;
+end
+
 module Page_classifier = struct
   let compact_lower text =
     text
@@ -1139,6 +1296,107 @@ module Page_classifier = struct
 
   let contains_any haystack needles =
     List.exists needles ~f:(fun n -> String.is_substring haystack ~substring:n)
+  ;;
+
+  let scheme_delim_index trimmed =
+    match String.substr_index trimmed ~pattern:"://" with
+    | Some idx when idx > 0 ->
+      let prefix = String.prefix trimmed idx in
+      if String.exists prefix ~f:(fun c ->
+           Char.equal c '/' || Char.equal c '?' || Char.equal c '#')
+      then None
+      else Some idx
+    | _ -> None
+  ;;
+
+  let url_path_segments raw =
+    let trimmed = String.strip raw in
+    let after_authority =
+      match scheme_delim_index trimmed with
+      | Some idx ->
+        let rest = String.drop_prefix trimmed (idx + 3) in
+        (match
+           String.lfindi rest ~f:(fun _ c ->
+             Char.equal c '/' || Char.equal c '?' || Char.equal c '#')
+         with
+         | Some p when Char.equal rest.[p] '/' -> String.drop_prefix rest p
+         | _ -> "/")
+      | None -> trimmed
+    in
+    let path_only =
+      match
+        String.lfindi after_authority ~f:(fun _ c -> Char.equal c '?' || Char.equal c '#')
+      with
+      | Some p -> String.prefix after_authority p
+      | None -> after_authority
+    in
+    path_only
+    |> String.lowercase
+    |> String.split ~on:'/'
+    |> List.filter ~f:(Fn.non String.is_empty)
+  ;;
+
+  let is_locale_segment s =
+    let len = String.length s in
+    if len = 2
+    then String.for_all s ~f:Char.is_alpha
+    else if len = 5 && (Char.equal s.[2] '-' || Char.equal s.[2] '_')
+    then
+      Char.is_alpha s.[0]
+      && Char.is_alpha s.[1]
+      && Char.is_alpha s.[3]
+      && Char.is_alpha s.[4]
+    else false
+  ;;
+
+  let strip_leading_locale = function
+    | loc :: (_ :: _ as rest) when is_locale_segment loc -> rest
+    | segs -> segs
+  ;;
+
+  let is_login_leaf = function
+    | "login" | "signin" | "sign-in" | "sign_in" | "log-in" | "log_in" -> true
+    | _ -> false
+  ;;
+
+  let is_clear_login_segments segs =
+    match strip_leading_locale segs with
+    | [ leaf ] when is_login_leaf leaf -> true
+    | [ ("auth" | "accounts" | "account" | "users" | "user" | "sso" | "saml" | "oauth" | "oauth2")
+      ; leaf
+      ]
+      when is_login_leaf leaf -> true
+    | [ ("oauth" | "oauth2"); "authorize" ] -> true
+    | [ ("session" | "sessions"); "new" ] -> true
+    | [ "i"; "flow"; "login" ] -> true
+    | _ -> false
+  ;;
+
+  let is_auth_login_segments segs =
+    is_clear_login_segments segs
+    || List.exists segs ~f:(fun s -> is_login_leaf s || String.equal s "authenticate")
+  ;;
+
+  let is_prefix_segments ~prefix segs =
+    List.length prefix <= List.length segs
+    && List.equal String.equal prefix (List.take segs (List.length prefix))
+  ;;
+
+  let redirected_to_login ~requested_url ~final_url ~has_password_input =
+    match requested_url, final_url with
+    | Some req, Some fin ->
+      let req_segs = url_path_segments req in
+      let fin_segs = url_path_segments fin in
+      if is_clear_login_segments req_segs
+         || List.equal String.equal req_segs fin_segs
+         || (is_auth_login_segments req_segs && is_prefix_segments ~prefix:req_segs fin_segs)
+      then false
+      else if is_clear_login_segments fin_segs
+      then true
+      else if has_password_input && is_auth_login_segments fin_segs
+      then true
+      else false
+    | _ -> false
   ;;
 
   let challenge_needles =
@@ -1172,24 +1430,27 @@ module Page_classifier = struct
     ]
   ;;
 
-  let classify ?status text =
+  let classify ?status ?requested_url ?final_url ?(has_password_input = false) text =
     match status with
     | Some 401 -> "login-wall"
     | Some 402 -> "paywall"
     | Some (403 | 429) -> "bot-challenge"
     | Some code when code >= 400 -> "http-error"
     | _ ->
-      let compact = compact_lower text in
-      let len = String.length compact in
-      if len < 4000 && contains_any compact challenge_needles
-      then "bot-challenge"
-      else if len < 3000 && contains_any compact login_needles
+      if redirected_to_login ~requested_url ~final_url ~has_password_input
       then "login-wall"
-      else if len < 5000 && contains_any compact paywall_needles
-      then "paywall"
-      else if len < 200
-      then "empty"
-      else "content"
+      else (
+        let compact = compact_lower text in
+        let len = String.length compact in
+        if len < 4000 && contains_any compact challenge_needles
+        then "bot-challenge"
+        else if len < 3000 && contains_any compact login_needles
+        then "login-wall"
+        else if len < 5000 && contains_any compact paywall_needles
+        then "paywall"
+        else if len < 200
+        then "empty"
+        else "content")
   ;;
 end
 
