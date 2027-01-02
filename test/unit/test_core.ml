@@ -264,7 +264,7 @@ let%expect_test "User_agent builds OS-appropriate frozen UA and matching CDP met
       Ixprobe_core.User_agent.platform_of_uname ~os_type ~sysname ~machine
     in
     let ov =
-      Ixprobe_core.User_agent.build_override ~platform ~chromium_version:version
+      Ixprobe_core.User_agent.build_override ~platform ~chromium_version:version ()
     in
     let serialized = Yojson.Safe.to_string ov.cdp_params in
     let has_headless =
@@ -295,6 +295,37 @@ let%expect_test "User_agent builds OS-appropriate frozen UA and matching CDP met
     cygwin-x86_64 | headless=false | nav=Win32
       ua=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36
       meta={"brands":[{"brand":"Chromium","version":"136"},{"brand":"Not(A:Brand","version":"99"},{"brand":"Google Chrome","version":"136"}],"fullVersionList":[{"brand":"Chromium","version":"136.0.0.0"},{"brand":"Not(A:Brand","version":"99.0.0.0"},{"brand":"Google Chrome","version":"136.0.0.0"}],"platform":"Windows","platformVersion":"15.0.0","architecture":"x86","bitness":"64","model":"","mobile":false,"wow64":false} |}]
+;;
+
+let%expect_test "User_agent optionally includes acceptLanguage in CDP params" =
+  let platform =
+    Ixprobe_core.User_agent.platform_of_uname
+      ~os_type:"Unix"
+      ~sysname:"Darwin"
+      ~machine:"arm64"
+  in
+  let without_lang =
+    Ixprobe_core.User_agent.build_override
+      ~platform
+      ~chromium_version:"Chrome/136.0.0.0"
+      ()
+  in
+  let with_lang =
+    Ixprobe_core.User_agent.build_override
+      ~accept_language:"en-US,en"
+      ~platform
+      ~chromium_version:"Chrome/136.0.0.0"
+      ()
+  in
+  let get_lang = function
+    | `Assoc fields ->
+      (match List.Assoc.find fields "acceptLanguage" ~equal:String.equal with
+       | Some (`String s) -> s
+       | _ -> "none")
+    | _ -> "none"
+  in
+  printf "without=%s with=%s\n" (get_lang without_lang.cdp_params) (get_lang with_lang.cdp_params);
+  [%expect {| without=none with=en-US,en |}]
 ;;
 
 let%expect_test "Page_classifier classifies status codes and page gates" =

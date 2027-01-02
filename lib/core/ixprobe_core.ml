@@ -1231,7 +1231,7 @@ module User_agent = struct
     | Arm64 | X86_64 -> "64"
   ;;
 
-  let build_override ~platform ~chromium_version =
+  let build_override ?accept_language ~platform ~chromium_version () =
     let major, full_version = parse_chromium_version chromium_version in
     let user_agent =
       sprintf
@@ -1276,10 +1276,13 @@ module User_agent = struct
     in
     let cdp_params =
       `Assoc
-        [ "userAgent", `String user_agent
-        ; "platform", `String navigator_platform
-        ; "userAgentMetadata", metadata
-        ]
+        (List.filter_opt
+           [ Some ("userAgent", `String user_agent)
+           ; Option.map accept_language ~f:(fun lang ->
+               "acceptLanguage", `String lang)
+           ; Some ("platform", `String navigator_platform)
+           ; Some ("userAgentMetadata", metadata)
+           ])
     in
     { user_agent; navigator_platform; metadata; cdp_params }
   ;;

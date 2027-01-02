@@ -994,7 +994,7 @@ let action_envelope st ~action ~prev_url ~since_seq ?(extra = []) () =
   Ixprobe_core.Envelope.success ?next ~result:(`Assoc base) ()
 ;;
 
-let version_string = "0.3.2"
+let version_string = "0.3.3"
 
 let int_field fields k =
   match assoc_find fields k with
@@ -1215,6 +1215,9 @@ let render_on_cdp
                    let%bind _ = call_tab ~method_:"Page.enable" ~params:(`Assoc []) () in
                    let%bind _ = call_tab ~method_:"Runtime.enable" ~params:(`Assoc []) () in
                    let%bind _ = call_tab ~method_:"Network.enable" ~params:(`Assoc []) () in
+                   let deterministic_locale_tz =
+                     (not headed) && Option.is_none session_name
+                   in
                    let%bind () =
                      if headed
                      then return ()
@@ -1231,10 +1234,15 @@ let render_on_cdp
                                ])
                            ()
                        in
+                       let accept_language =
+                         if deterministic_locale_tz then Some "en-US,en" else None
+                       in
                        let ua_override =
                          Ixprobe_core.User_agent.build_override
+                           ?accept_language
                            ~platform:(detect_host_platform ())
                            ~chromium_version
+                           ()
                        in
                        let%map _ =
                          call_tab
@@ -1243,9 +1251,6 @@ let render_on_cdp
                            ()
                        in
                        ())
-                   in
-                   let deterministic_locale_tz =
-                     (not headed) && Option.is_none session_name
                    in
                    let%bind () =
                      if not deterministic_locale_tz

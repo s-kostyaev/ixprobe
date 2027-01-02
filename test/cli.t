@@ -3,7 +3,7 @@ WebSocket client, accessibility refs, compound action deltas, CSS inspection,
 deterministic checks, annotated screenshots, and handoff/resume.
 
   $ ixprobe about
-  {"ok":true,"result":{"name":"ixprobe","version":"0.3.2"}}
+  {"ok":true,"result":{"name":"ixprobe","version":"0.3.3"}}
 
 Missing session returns a typed contract error with a next command:
 
@@ -268,7 +268,7 @@ Render works ephemerally, with --session, and enforces --public-only SSRF guard:
   $ jq -c '{status, classification, chromium_version, headed, session, locale, timezone}' "$PWD/m-ephem.json"
   {"status":200,"classification":"content","chromium_version":"Chrome/136.0.0.0","headed":false,"session":null,"locale":"en-US","timezone":"UTC"}
 
-  $ jq -s -c '{activated: any(.method == "Target.activateTarget"), ua_meta_ok: any(.method == "Emulation.setUserAgentOverride" and (.params.userAgentMetadata.brands | length) == 3 and (.params.userAgentMetadata.fullVersionList | length) == 3 and .params.userAgentMetadata.mobile == false and .params.userAgentMetadata.wow64 == false and ((.params | tostring | ascii_downcase | contains("headless")) | not)), locale_set: any(.method == "Emulation.setLocaleOverride" and .params.locale == "en-US"), tz_set: any(.method == "Emulation.setTimezoneOverride" and .params.timezoneId == "UTC")}' "$PWD/cdp.log"
+  $ jq -s -c '{activated: any(.method == "Target.activateTarget"), ua_meta_ok: any(.method == "Emulation.setUserAgentOverride" and .params.acceptLanguage == "en-US,en" and (.params.userAgentMetadata.brands | length) == 3 and (.params.userAgentMetadata.fullVersionList | length) == 3 and .params.userAgentMetadata.mobile == false and .params.userAgentMetadata.wow64 == false and ((.params | tostring | ascii_downcase | contains("headless")) | not)), locale_set: any(.method == "Emulation.setLocaleOverride" and .params.locale == "en-US"), tz_set: any(.method == "Emulation.setTimezoneOverride" and .params.timezoneId == "UTC")}' "$PWD/cdp.log"
   {"activated":true,"ua_meta_ok":true,"locale_set":true,"tz_set":true}
 
   $ : > "$PWD/cdp.log"
